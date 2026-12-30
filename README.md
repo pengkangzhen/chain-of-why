@@ -15,7 +15,7 @@
  Claude Code hooks：SessionStart → brief（注入未结任务 + RUNLOG 漂移）                     │
                     Stop        → nudge（裁决信号提醒落账，每会话至多一次）                ▼
                                                                     render ─▶ .whylog/view/*.html
-                                                                   （index 主线图 + 任务卡，禁手编）
+                                                                   （index 进展看板 + 任务卡，禁手编）
                                                                     内嵌 git 仓 ─▶ add 即自动 commit 备份
 ```
 
@@ -24,19 +24,26 @@
 - **入口三门**：平凡词（排版/对齐/字体…）命中且无裁决信号 → 拒绝；黑话词（通道/口径/锚…）命中 → 警告 + 白话建议；**裁决见证**——agent 写 decision 须 `--user-approved`，裁决权在用户，agent 只记录不定案（均可 `--raw` 显式放行；词表在 config，可增删）
 - **多写者**：任何人、任何 agent（Claude Code / Codex / 未来工具）、甚至定时补账任务，都走同一个 CLI——规则长在咽喉上，不依赖谁读过说明书
 
-## 主线图（index.html）
+## 进展看板（index.html）
 
-git-log 风格的一页式界面：一行一个任务，按出生顺序排布；**每行可直接展开该任务的推理链**（问题→发现→方案→裁决→衔接），点标题进入单任务卡页。
+按模块分列的看板视图：每个配置阶段占一列（列头带模块标签、任务计数与阶段章程问题），每列下堆叠该模块的任务卡片；点卡片标题进入单任务因果树页（`T-*.html`），也可在卡片底部原地展开该任务的推理链。
 
-| 轨道 | 进入条件 | 语义 |
+| 分列 / 标识 | 规则 | 语义 |
 |---|---|---|
-| **主轨**（深色粗线） | 裁决带 `paper_line`/`system_line`，或 status `promoted` | 服务交付物的任务——项目主线 |
-| **项目外轨**（琥珀色，主轨左侧） | `scope=external` | 另一项目自己的主线，与本项目平行推进 |
-| **支线**（浅灰细线） | 其余（进行中/已废弃） | 项目内未决线程；成果经 `link` 以虚线汇入弧回到主线 |
+| **模块列**（如网络层 / 风险量化…） | `config.json` 的 `stages` 按序排布（含 0 项阶段，保持骨架可见） | 对应项目各研究/工程模块；无配置时自动按 `unit` 前缀分列 |
+| **未分组**（最左侧，有则显示） | `unit` 未匹配任何已配置阶段 | 跨模块或暂未归类的任务 |
+| **项目外**（最右侧，琥珀色，有则显示） | `scope=external` | 另一项目自己的主线，与本项目平行推进 |
 
-- 主线是**梳理出来的，不是事先定的**：启发式给初稿，任务随裁决升降轨；
-- 圆点颜色 = 任务状态（进行中/已裁决/已转正/已废弃），与页首统计同源；
-- 图上接不上的地方就是缺账的地方：支线没有汇入弧 = 缺 `link`。
+- **每张任务卡片包含 5 个核心字段**：
+  1. **任务名称**（`title`，点击进入 `T-*.html` 因果树详情页）
+  2. **状态**（5 态：`未完成 todo` / `进行中 in_progress` / `待验收 pending_review` / `阻塞 blocked` / `已完成 done`；历史 JSONL 中的旧状态 `active/decided/promoted/dropped` 在读取时自动归一化）
+  3. **所属模块**（列归属 + 卡片角标显式展示）
+  4. **内容**（`content`；未单独填写时自动从「最新有效裁决 → 最新发现 → 问题入口 → 契约目的」提炼）
+  5. **交付物链接**（`deliverables`：支持在线 URL 与本地图表/文档如 `outputs/fig.html`、`*.pdf`、`*.png`、`*.md`；`serve` 模式下通过 `/files/` 安全直链预览，静态页使用相对路径）
+- **列内排序**：按最近活动时间倒序排列；
+- **顶部筛选栏**：支持全文搜索、5 态计数点击筛选、`未完结 / 有交付物 / 问题 / 调研 / 原因 / 实证 / 方案 / 裁决 / 衔接` 芯片过滤，以及一键「隐藏空列」。
+- **排除非模块整理任务**：目录归位、文档结构调整等与业务开发无关的任务，在 `config.json` 的 `wordlists.trivial` 中默认拦截；已入账的旧任务可通过 `scope=hidden`（CLI 或看板卡片上的 `⊘` 按钮）从看板隐藏，事件仍保留在 `chain.jsonl` 中且可随时恢复。
+- **统一本地看板**：不区分「静态看板 / 可编辑看板」——只有一个看板。运行 `render --open`（或 `serve --open`）启动本地服务并打开（仅监听 `127.0.0.1`），支持在网页内直接**新增 / 重命名 / 拖拽排序 / 删除模块**（写回 `configs/tasklog/config.json`，删除模块时该列任务自动落入「未分组」），以及**新增 / 编辑 / 拖拽移列 / 隐藏 / 恢复任务卡片**（全部以 append-only 事件写入 `chain.jsonl`）；直接 `render` 也会同步生成同一份 `.whylog/view/*.html` 文件。
 
 ## Quick start
 
@@ -61,7 +68,15 @@ uv run --no-sync python scripts/render_tasklog.py render --open
 ```
 
 ```bash
-# 5. 体检（钩子层静默失败的可视化）
+# 5. 打开统一本地看板（等价于 render --open；支持增删改/拖拽排序模块与卡片）
+python3 scripts/render_tasklog.py serve --open
+
+# 6. CLI 管理模块与任务属性
+python3 scripts/render_tasklog.py stage ls
+python3 scripts/render_tasklog.py stage add --label "数据基建" --key "0-data" --question "数据如何获取？"
+python3 scripts/render_tasklog.py add update --task T-20261105-1 --scope hidden
+
+# 7. 体检（钩子层静默失败的可视化）
 python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock 健康检查
 ```
 
@@ -71,7 +86,8 @@ python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock 健�
 
 | type | 必填 | 可选 | 含义 |
 |---|---|---|---|
-| task.new | title, unit | parent, purpose, input, action, output, scope | 建任务（ID=T-YYYYMMDD-N，契约四项；scope=external 落项目外轨） |
+| task.new | title, unit | parent, purpose, input, action, output, scope, content, deliverables | 建任务（ID=T-YYYYMMDD-N；scope=external 落项目外列，scope=hidden 不进看板） |
+| task.update | （title/unit/scope/purpose/content/deliverables 至少一项） | title, unit, scope, purpose, content, deliverables | 追加修正标题/模块/可见性/目标/内容/交付物（看板编辑与拖拽均写此事件） |
 | obs | text | evidence | 问题入口 |
 | finding | text, kind | evidence | 发现（封闭三源 kind：survey 调研=外部考察 / cause 原因=内部诊断 / trial 实证=实验测量） |
 | option | option_id, text | effect, cost, ref | 备选方案（ref=所治原因的 ts，视图挂树） |
@@ -110,7 +126,7 @@ python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock 健�
 }
 ```
 
-阶段三元组：`[key, label, charter_question]`——章程问题挂在主线图阶段标签的悬停提示里。
+阶段三元组：`[key, label, charter_question]`——章程问题直接展示在对应看板列的列头下方。
 
 ## Claude Code hooks 接入（可选）
 
@@ -148,7 +164,7 @@ AI agent      └─────────────────────
  Claude Code hooks: SessionStart → brief (inject open tasks + RUNLOG drift)             │
                     Stop        → nudge (remind once per session on unlogged decisions) ▼
                                                                      render ─▶ .whylog/view/*.html
-                                                                    (index mainline map + task cards)
+                                                                    (index Kanban board + task cards)
                                                      inner git repo ─▶ auto-commit on every add
 ```
 
@@ -157,19 +173,26 @@ AI agent      └─────────────────────
 - **Three entry gates**: trivial words (layout/alignment/font…) with no decision signal → reject; jargon → warn with a plain-word suggestion; **decision witness** — an agent writing a decision must pass `--user-approved`: the right to decide belongs to the user, agents record but never rule (all bypassable with `--raw`; word lists live in config)
 - **Many writers**: any person, any agent (Claude Code / Codex / future tools), even scheduled backfill jobs — all through the same CLI; the rules live at the chokepoint, nobody needs to have read a manual
 
-## The mainline map (index.html)
+## The Kanban board (index.html)
 
-A one-page git-log-style view: one row per task in birth order; **each row unfolds that task's reasoning chain in place** (problem → findings → options → decision → links); the title opens the per-task card page.
+A module-column Kanban view: each configured stage gets its own column (header with module badge, live item count, and charter question), stacking task cards underneath. Clicking a card title opens the full per-task causal tree page (`T-*.html`), and each card can also unfold its reasoning chain inline.
 
-| Rail | Entry condition | Meaning |
+| Column / badge | Rule | Meaning |
 |---|---|---|
-| **Trunk** (dark, thick) | decision carries `paper_line`/`system_line`, or status `promoted` | tasks serving the deliverables — the project mainline |
-| **External rail** (amber, left of the trunk) | `scope=external` | another project's own mainline, running in parallel |
-| **Side lanes** (light grey) | everything else (active/dropped) | open threads inside the project; outcomes merge back via dashed `link` arcs |
+| **Module columns** | `stages` from `config.json` in order (empty stages stay visible to show the project skeleton) | one column per research/engineering module; zero-config mode derives columns from `unit` prefixes |
+| **Ungrouped (`未分组`)** | leftmost column (shown when non-empty) for units outside configured stages | cross-cutting or uncategorized tasks |
+| **External (`项目外`)** | rightmost amber column (shown when `scope=external` tasks exist) | another project's own thread running in parallel |
 
-- The mainline is **combed out, not declared**: a heuristic drafts it, and tasks rise or fall as decisions land;
-- dot color = task status (active/decided/promoted/dropped), same mapping as the header legend;
-- gaps on the map are gaps in the ledger: a side lane without a merge arc = a missing `link`.
+- **Five required fields on every task card**:
+  1. **Title** (`title`, links to `T-*.html` causal tree detail page)
+  2. **Status** (5 states: `todo` 未完成 / `in_progress` 进行中 / `pending_review` 待验收 / `blocked` 阻塞 / `done` 已完成; legacy `active/decided/promoted/dropped` events normalize automatically on read)
+  3. **Module** (column grouping + explicit module pill on the card)
+  4. **Content** (`content`; falls back to latest live decision → latest finding → latest observation → contract purpose when unset)
+  5. **Deliverable links** (`deliverables`: external URLs or local charts/docs like `outputs/fig.html`, `*.pdf`, `*.png`, `*.md`; served safely via `/files/` in `serve` mode and relative links in static views)
+- **In-column ordering**: sorted by latest activity first;
+- **Sticky filter bar**: full-text search, clickable 5-state counters, `未完结 / 有交付物` and role filter chips, and a one-click "hide empty columns" toggle.
+- **Hide non-module housekeeping**: directory reorganization / doc-tree chores are blocked by default via `wordlists.trivial` in `config.json`; existing entries can be hidden from the board with `scope=hidden` (via CLI or the `⊘` card button) while remaining intact in `chain.jsonl` and restorable anytime.
+- **One unified local board**: no separate static vs. editable views. `render --open` (or `serve --open`) launches the local server (`127.0.0.1` only) with **add / rename / drag-reorder / delete modules** (saved to `configs/tasklog/config.json`; deleting a module moves its cards to `未分组`) and **add / edit / drag-move / hide / restore cards** (append-only events in `chain.jsonl`); plain `render` writes the exact same HTML to `.whylog/view/*.html`.
 
 ## Quick start
 
@@ -194,7 +217,15 @@ python3 scripts/render_tasklog.py render --open
 ```
 
 ```bash
-# 5. health check (makes silent hook failures visible)
+# 5. open the unified local board (same as render --open)
+python3 scripts/render_tasklog.py serve --open
+
+# 6. manage modules and task visibility via CLI
+python3 scripts/render_tasklog.py stage ls
+python3 scripts/render_tasklog.py stage add --label "Data" --key "0-data" --question "Where does data come from?"
+python3 scripts/render_tasklog.py add update --task T-20261105-1 --scope hidden
+
+# 7. health check (makes silent hook failures visible)
 python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock
 ```
 
@@ -204,7 +235,8 @@ The project goal line is extracted automatically from the first paragraph under 
 
 | type | required | optional | meaning |
 |---|---|---|---|
-| task.new | title, unit | parent, purpose, input, action, output, scope | create a task (id auto T-YYYYMMDD-N; contract quadruple; scope=external puts it on the external rail) |
+| task.new | title, unit | parent, purpose, input, action, output, scope, content, deliverables | create a task (id auto T-YYYYMMDD-N; scope=external -> external column; scope=hidden -> excluded from board) |
+| task.update | (at least one of title/unit/scope/purpose/content/deliverables) | title, unit, scope, purpose, content, deliverables | append-only update for title, module, visibility, purpose, content, or deliverables |
 | obs | text | evidence | problem entry |
 | finding | text, kind | evidence | finding (closed triad: survey = external scan / cause = internal diagnosis / trial = empirical measurement) |
 | option | option_id, text | effect, cost, ref | an option (ref = ts of the cause it addresses; hangs under it in the tree) |
@@ -243,7 +275,7 @@ The project goal line is extracted automatically from the first paragraph under 
 }
 ```
 
-Stage triples: `[key, label, charter_question]` — the charter question rides the stage label's tooltip on the mainline map.
+Stage triples: `[key, label, charter_question]` — the charter question appears right under the column header on the board.
 
 ## Claude Code hooks (optional)
 

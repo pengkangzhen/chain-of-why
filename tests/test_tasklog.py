@@ -60,9 +60,9 @@ def test_brief_lists_open_tasks_only(tmp_path, capsys):
     mod.append_event(root, {"ts": "2026-10-19T10:00", "by": "human", "task": "T-20261019-1",
                             "type": "task.new", "title": "未结", "unit": "u"})
     mod.append_event(root, {"ts": "2026-10-19T10:01", "by": "human", "task": "T-20261019-2",
-                            "type": "task.new", "title": "已废弃", "unit": "u"})
+                            "type": "task.new", "title": "已完成", "unit": "u"})
     mod.append_event(root, {"ts": "2026-10-19T10:02", "by": "human", "task": "T-20261019-2",
-                            "type": "status", "state": "dropped"})
+                            "type": "status", "state": "done"})
     mod.run_brief(root)
     out = capsys.readouterr().out
     assert "T-20261019-1" in out and "未结" in out
@@ -108,7 +108,7 @@ def test_options_grouped_under_single_problem():
          "option_id": "C", "text": "丙"},
         {"ts": "2026-10-17T15:06", "by": "h", "task": "T-1", "type": "decision",
          "chosen": "B", "rationale": "选乙"},
-        {"ts": "2026-10-17T15:07", "by": "h", "task": "T-1", "type": "status", "state": "decided"},
+        {"ts": "2026-10-17T15:07", "by": "h", "task": "T-1", "type": "status", "state": "pending_review"},
     ]
     tasks = mod.build_tasks(events)
     html = mod.task_node(tasks["T-1"], tasks)
@@ -130,7 +130,7 @@ def test_backfill_ts_controls_id_date(tmp_path):
         mod.norm_ts("2026-10-17 21:00")                     # space instead of T
 
 
-def test_index_rows_narrative_order_with_stage_labels():
+def test_index_kanban_groups_by_stage_and_orders_columns():
     events = [
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
          "title": "韧性卡", "unit": "2-resilience/metrics"},
@@ -144,13 +144,13 @@ def test_index_rows_narrative_order_with_stage_labels():
     stages = [("0-network", "网络层"), ("1-risk", "风险量化"), ("2-resilience", "韧性量化")]
     html = mod.index_page(mod.build_tasks(events), stages, goal="研究目标一句话")
     assert "研究目标一句话" in html                                  # charter goal on index
-    order = [html.index(s) for s in ("风险前", "韧性卡", "风险后", "杂项")]
-    assert order == sorted(order)               # one narrative rail, rows in birth order
-    assert "风险量化" in html and "韧性量化" in html                # stage labels ride the rows
-    assert "其他" in html and "杂项" in html                        # unknown unit -> 其他
+    col_order = [html.index(s) for s in ("未分组", "网络层", "风险量化", "韧性量化")]
+    assert col_order == sorted(col_order)                            # ungrouped left, then configured stages (incl. empty)
+    assert html.index("风险后") < html.index("风险前")                # newer activity rises to top within column
+    assert "杂项" in html and "暂无任务" in html                      # ungrouped card + empty stage placeholder
 
 
-def test_stage_sections_autoderive_without_config():
+def test_board_columns_autoderive_without_config():
     events = [
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
          "title": "a", "unit": "2-resilience/x"},
@@ -159,15 +159,15 @@ def test_stage_sections_autoderive_without_config():
         {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new",
          "title": "c", "unit": "misc"},
     ]
-    labels = [label for label, _ in mod.stage_sections(mod.build_tasks(events), [])]
-    assert labels == ["1-risk", "2-resilience", "misc"]            # numeric prefixes first, zero config
+    labels = [c["label"] for c in mod.board_columns(mod.build_tasks(events), [])]
+    assert labels == ["1-risk", "2-resilience", "misc"]              # numeric prefixes first, zero config
 
 
-def test_stage_sections_strips_docs_prefix():
+def test_board_columns_strips_docs_prefix():
     events = [{"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
                "title": "a", "unit": "docs/1-risk/quant/x"}]
-    secs = mod.stage_sections(mod.build_tasks(events), [("1-risk", "风险量化")])
-    assert secs[0][0] == "风险量化"                                # docs/ prefix tolerated
+    cols = mod.board_columns(mod.build_tasks(events), [("1-risk", "风险量化")])
+    assert cols[0]["label"] == "风险量化" and len(cols[0]["tasks"]) == 1  # docs/ prefix tolerated
 
 
 def test_load_goal_reads_agents_md_first_paragraph(tmp_path):
@@ -319,35 +319,233 @@ def test_index_chain_shows_link_nodes_and_inbound_markers():
     assert "↩1" in html                                         # inbound marker on the divider
 
 
-def test_index_map_mainline_and_merge_arcs():
+def test_index_kanban_cards_five_fields_and_external():
     events = [
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
-         "title": "主线任务", "unit": "1-risk/a"},
-        {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "decision",
-         "chosen": "B", "rationale": "走扩展", "paper_line": "论文一"},
+         "title": "已完成任务", "unit": "1-risk/quant/extended-gpr",
+         "content": "完成 240 国月度风险面板构建",
+         "deliverables": [{"label": "风险热力图", "url": "outputs/risk_map.html"}]},
+        {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "status",
+         "state": "done"},
         {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new",
-         "title": "支线任务", "unit": "1-risk/b"},
+         "title": "调研任务", "unit": "1-risk/b", "purpose": "探索备用口径"},
+        {"ts": "2026-10-02T11:00", "by": "h", "task": "T-2", "type": "finding",
+         "kind": "survey", "text": "已有 44 国基线", "evidence": "https://example.com/doc"},
         {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new",
-         "title": "汇入任务", "unit": "1-risk/c", "parent": "T-1"},
-        {"ts": "2026-10-03T11:00", "by": "h", "task": "T-3", "type": "link",
+         "title": "阻塞任务", "unit": "1-risk/c", "parent": "T-1"},
+        {"ts": "2026-10-03T11:00", "by": "h", "task": "T-3", "type": "status",
+         "state": "blocked"},
+        {"ts": "2026-10-03T12:00", "by": "h", "task": "T-3", "type": "link",
          "to": "T-2", "why": "复用结论"},
         {"ts": "2026-10-04T10:00", "by": "h", "task": "T-4", "type": "task.new",
-         "title": "废弃任务", "unit": "1-risk/d"},
+         "title": "未完成任务", "unit": "1-risk/d"},
         {"ts": "2026-10-04T11:00", "by": "h", "task": "T-4", "type": "status",
-         "state": "dropped"},
+         "state": "todo"},
         {"ts": "2026-10-05T10:00", "by": "h", "task": "T-5", "type": "task.new",
          "title": "外部课题", "unit": "misc/x"},
         {"ts": "2026-10-05T11:00", "by": "h", "task": "T-5", "type": "status",
-         "state": "active", "scope": "external"},
+         "state": "in_progress", "scope": "external"},
     ]
-    html = mod.index_page(mod.build_tasks(events),
-                          [("1-risk", "风险量化", "如何量化地缘政治风险？")])
-    assert 'class="gg"' in html and "主轨" in html                # git-log map with legend
-    assert "lane main" in html and "lane ext" in html             # trunk + external rail
-    assert "项目外（另一项目的主线）" in html                      # external rail in the legend
-    lx = lambda cls: int(re.search(rf'class="{cls}" x1="(\d+)"', html).group(1))
-    assert lx("lane ext") < lx("lane main")                       # external rail LEFT of the trunk
-    assert "e-fork" in html and "e-merge" in html                 # peel-off fork + merge-in arc
-    assert "复用结论" in html                                     # link surfaces as merge with why
-    order = [html.index(s) for s in ("主线任务", "支线任务", "汇入任务", "废弃任务", "外部课题")]
-    assert order == sorted(order)                                 # rows in birth order
+    tasks = mod.build_tasks(events)
+    html = mod.index_page(tasks, [("1-risk", "风险量化", "如何量化地缘政治风险？")])
+    assert 'class="kb-board"' in html
+    assert "如何量化地缘政治风险？" in html                        # stage charter question on column header
+    assert "已完成" in html and "阻塞" in html and "未完成" in html
+    assert "待验收" in html and "进行中" in html                 # all 5 statuses in header counts
+    assert 'class="kc-pill is-mod" title="所属模块">风险量化</span>' in html  # module pill displayed on cards
+    assert "extended-gpr</span>" in html                          # sub-unit tag distilled on card
+    assert "完成 240 国月度风险面板构建" in html                   # explicit content displayed
+    assert 'href="../../outputs/risk_map.html"' in html
+    assert 'data-rel="outputs/risk_map.html"' in html             # auto-upgraded to /files/ under http://
+    assert "风险热力图" in html
+    assert "调研：</span>已有 44 国基线" in html                  # event distillation fallback when no explicit content
+    assert 'href="https://example.com/doc"' in html               # URL evidence auto-promoted to deliverable link
+    assert "kb-ext" in html and "项目外" in html and "外部课题" in html
+    assert "复用结论" in html and "↩1" in html
+    assert "+ 新增模块" in html                                   # unified view always includes edit controls
+
+
+def test_legacy_status_normalization_and_detail_page():
+    events = [
+        {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new", "title": "a", "unit": "u"},
+        {"ts": "2026-10-01T10:01", "by": "h", "task": "T-1", "type": "status", "state": "active"},
+        {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new", "title": "b", "unit": "u"},
+        {"ts": "2026-10-02T10:01", "by": "h", "task": "T-2", "type": "status", "state": "decided"},
+        {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new", "title": "c", "unit": "u",
+         "content": "详细内容", "deliverables": [{"label": "图表", "url": "outputs/chart.png"}]},
+        {"ts": "2026-10-03T10:01", "by": "h", "task": "T-3", "type": "status", "state": "promoted"},
+        {"ts": "2026-10-04T10:00", "by": "h", "task": "T-4", "type": "task.new", "title": "d", "unit": "u"},
+        {"ts": "2026-10-04T10:01", "by": "h", "task": "T-4", "type": "status", "state": "dropped"},
+    ]
+    tasks = mod.build_tasks(events)
+    assert [tasks[f"T-{i}"]["status"] for i in range(1, 5)] == [
+        "in_progress", "pending_review", "done", "todo"
+    ]
+    detail = mod.task_page(tasks["T-3"], tasks, stages=[("u", "模块U")])
+    assert "模块U" in detail and "已完成" in detail
+    assert "详细内容" in detail
+    assert 'href="../../outputs/chart.png"' in detail
+    assert 'data-rel="outputs/chart.png"' in detail
+
+
+def test_task_update_replay_and_hidden_scope():
+    events = [
+        {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
+         "title": "原标题", "unit": "misc", "purpose": "原目标"},
+        {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "task.update",
+         "title": "新标题", "unit": "1-risk/sub", "purpose": "新目标"},
+        {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new",
+         "title": "目录整理", "unit": "docs/"},
+        {"ts": "2026-10-02T11:00", "by": "h", "task": "T-2", "type": "task.update",
+         "scope": "hidden"},
+    ]
+    tasks = mod.build_tasks(events)
+    assert tasks["T-1"]["title"] == "新标题"
+    assert tasks["T-1"]["unit"] == "1-risk/sub"
+    assert tasks["T-1"]["contract"]["purpose"] == "新目标"
+
+    page = mod.index_page(tasks, [("1-risk", "风险量化")])
+    board_part, hidden_part = page.split('id="kb-hidden"')
+    assert "新标题" in board_part
+    assert "目录整理" not in board_part                           # hidden task omitted from board columns
+    assert "进行中 1" in page                                     # hidden task excluded from header counts
+    assert "推理链" not in board_part                             # task.update does not pollute card reasoning chain
+    assert "已隐藏 1" in page and "恢复显示" in hidden_part       # hidden task sits in collapsed recovery panel
+
+    events.append({"ts": "2026-10-03T10:00", "by": "h", "task": "T-2",
+                   "type": "task.update", "scope": "internal"})
+    restored = mod.build_tasks(events)
+    restored_html = mod.index_page(restored, [("1-risk", "风险量化")])
+    assert "目录整理" in restored_html and "已隐藏" not in restored_html
+
+
+def test_config_example_trivial_gate_blocks_housekeeping():
+    repo = Path(__file__).resolve().parents[1]
+    cfg_path = repo / "config.example.json"
+    if not cfg_path.exists():
+        cfg_path = repo / "configs" / "tasklog" / "config.json"
+    wl = json.loads(cfg_path.read_text(encoding="utf-8"))["wordlists"]
+    with pytest.raises(SystemExit):
+        mod.check_gates({"type": "task.new", "title": "项目文档归置调整：根目录散件归位"}, wl, raw=False)
+
+
+def test_save_and_mutate_stages_preserves_wordlists(tmp_path):
+    repo = tmp_path / "proj"
+    root = repo / ".whylog"
+    cfg = repo / "configs" / "tasklog" / "config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"stages": [], "wordlists": {"trivial": ["排版"], "jargon": {}}},
+                              ensure_ascii=False), encoding="utf-8")
+    mod.append_event(root, {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1",
+                            "type": "task.new", "title": "现有任务", "unit": "1-risk/x"})
+
+    # zero-config seeding keeps existing column when adding the first configured stage
+    stages = mod.mutate_stages(root, "add", {"label": "数据基建", "question": "数据怎么来？"})
+    assert [s[1] for s in stages] == ["1-risk", "数据基建"]
+    new_key = stages[1][0]
+
+    # update label & question
+    stages = mod.mutate_stages(root, "update", {"key": new_key, "label": "数据层", "question": "口径？"})
+    assert stages[1] == (new_key, "数据层", "口径？")
+
+    # reorder
+    stages = mod.mutate_stages(root, "reorder", {"keys": [new_key, "1-risk"]})
+    assert [s[0] for s in stages] == [new_key, "1-risk"]
+
+    # delete
+    stages = mod.mutate_stages(root, "delete", {"key": new_key})
+    assert [s[0] for s in stages] == ["1-risk"]
+
+    saved = json.loads(cfg.read_text(encoding="utf-8"))
+    assert saved["wordlists"]["trivial"] == ["排版"]              # wordlists preserved
+
+
+def test_editable_server_crud_roundtrip(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    repo = tmp_path / "proj"
+    root = repo / ".whylog"
+    root.mkdir(parents=True)
+    cfg = repo / "configs" / "tasklog" / "config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({"stages": [["0-data", "数据基建"]], "wordlists": {}},
+                              ensure_ascii=False), encoding="utf-8")
+    out_dir = repo / "outputs"
+    out_dir.mkdir()
+    (out_dir / "chart.html").write_text("<h1>Chart OK</h1>", encoding="utf-8")
+
+    srv = mod.create_server(root, "127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def post(path, payload):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        # GET / returns unified board with 5 statuses
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+            page = resp.read().decode("utf-8")
+        assert "+ 新增模块" in page and "数据基建" in page
+        assert "待验收" in page and "阻塞" in page
+        assert "js-move-col" not in page
+        assert '<div class="kb-head" draggable="true"' in page
+
+        # GET /files/ serves local deliverable and blocks traversal
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/files/outputs/chart.html") as resp:
+            assert resp.status == 200
+            assert "Chart OK" in resp.read().decode("utf-8")
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/files/../../etc/passwd")
+        assert exc.value.code == 403
+
+        # add stage and reorder via drag-drop API
+        res = post("/api/stages", {"action": "add", "key": "1-risk", "label": "风险量化"})
+        assert [s[0] for s in res["stages"]] == ["0-data", "1-risk"]
+        res = post("/api/stages", {"action": "reorder", "keys": ["1-risk", "0-data"]})
+        assert [s[0] for s in res["stages"]] == ["1-risk", "0-data"]
+
+        # create task card with content + deliverable + status
+        created = post("/api/tasks", {
+            "title": "新卡",
+            "unit": "0-data",
+            "status": "pending_review",
+            "content": "产出首版图表",
+            "deliverables": [{"label": "可视化图表", "url": "outputs/chart.html"}],
+        })
+        tid = created["id"]
+        assert tid.startswith("T-")
+
+        # move card, update content/deliverables/status, add note
+        post(f"/api/tasks/{tid}/update", {
+            "title": "改名卡",
+            "unit": "1-risk",
+            "status": "blocked",
+            "content": "等待数据源确认",
+            "deliverables": [{"label": "文档", "url": "https://example.com/spec"}],
+            "note": "挪列",
+        })
+        tasks = mod.build_tasks(mod.load_events(root))
+        assert tasks[tid]["title"] == "改名卡"
+        assert tasks[tid]["unit"] == "1-risk"
+        assert tasks[tid]["status"] == "blocked"
+        assert tasks[tid]["content"] == "等待数据源确认"
+        assert tasks[tid]["deliverables"] == [{"label": "文档", "url": "https://example.com/spec"}]
+
+        # hide then restore
+        post(f"/api/tasks/{tid}/update", {"scope": "hidden"})
+        assert mod.build_tasks(mod.load_events(root))[tid]["scope"] == "hidden"
+        post(f"/api/tasks/{tid}/update", {"scope": "internal"})
+        assert mod.build_tasks(mod.load_events(root))[tid]["scope"] == "internal"
+    finally:
+        srv.shutdown()
+        srv.server_close()
