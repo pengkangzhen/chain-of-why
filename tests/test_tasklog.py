@@ -319,32 +319,32 @@ def test_index_chain_shows_link_nodes_and_inbound_markers():
     assert "↩1" in html                                         # inbound marker on the divider
 
 
-def test_index_kanban_cards_five_fields_and_external():
+def test_index_kanban_cards_five_fields_and_tiers():
     events = [
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
-         "title": "已完成任务", "unit": "1-risk/quant/extended-gpr",
+         "title": "已完成任务", "unit": "1-risk/quant/extended-gpr", "tier": "adr",
          "content": "完成 240 国月度风险面板构建",
          "deliverables": [{"label": "风险热力图", "url": "outputs/risk_map.html"}]},
         {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "status",
          "state": "done"},
         {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new",
-         "title": "调研任务", "unit": "1-risk/b", "purpose": "探索备用口径"},
+         "title": "调研任务", "unit": "1-risk/b", "purpose": "探索备用口径", "tier": "spike"},
         {"ts": "2026-10-02T11:00", "by": "h", "task": "T-2", "type": "finding",
          "kind": "survey", "text": "已有 44 国基线", "evidence": "https://example.com/doc"},
         {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new",
-         "title": "阻塞任务", "unit": "1-risk/c", "parent": "T-1"},
+         "title": "阻塞任务", "unit": "1-risk/c", "parent": "T-1", "tier": "rfc"},
         {"ts": "2026-10-03T11:00", "by": "h", "task": "T-3", "type": "status",
          "state": "blocked"},
         {"ts": "2026-10-03T12:00", "by": "h", "task": "T-3", "type": "link",
          "to": "T-2", "why": "复用结论"},
         {"ts": "2026-10-04T10:00", "by": "h", "task": "T-4", "type": "task.new",
-         "title": "未完成任务", "unit": "1-risk/d"},
+         "title": "未完成任务", "unit": "1-risk/d", "tier": "adr"},
         {"ts": "2026-10-04T11:00", "by": "h", "task": "T-4", "type": "status",
          "state": "todo"},
         {"ts": "2026-10-05T10:00", "by": "h", "task": "T-5", "type": "task.new",
-         "title": "外部课题", "unit": "misc/x"},
+         "title": "归档旧方案", "unit": "misc/x", "tier": "archived"},
         {"ts": "2026-10-05T11:00", "by": "h", "task": "T-5", "type": "status",
-         "state": "in_progress", "scope": "external"},
+         "state": "done"},
     ]
     tasks = mod.build_tasks(events)
     html = mod.index_page(tasks, [("1-risk", "风险量化", "如何量化地缘政治风险？")])
@@ -360,7 +360,10 @@ def test_index_kanban_cards_five_fields_and_external():
     assert "风险热力图" in html
     assert "调研：</span>已有 44 国基线" in html                  # event distillation fallback when no explicit content
     assert 'href="https://example.com/doc"' in html               # URL evidence auto-promoted to deliverable link
-    assert "kb-ext" in html and "项目外" in html and "外部课题" in html
+    assert 'data-tier="adr"' in html and 'data-tier="rfc"' in html
+    assert 'data-tier="spike"' in html and 'data-tier="archived"' in html
+    assert 'data-tf="adr"' in html and 'data-tf="spike"' in html  # top tier filter pills present
+    assert "kb-ext" not in html                                   # legacy scope=external column removed
     assert "复用结论" in html and "↩1" in html
     assert "+ 新增模块" in html                                   # unified view always includes edit controls
 
@@ -388,35 +391,35 @@ def test_legacy_status_normalization_and_detail_page():
     assert 'data-rel="outputs/chart.png"' in detail
 
 
-def test_task_update_replay_and_hidden_scope():
+def test_task_update_replay_and_tier_transitions():
     events = [
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
          "title": "原标题", "unit": "misc", "purpose": "原目标"},
         {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "task.update",
-         "title": "新标题", "unit": "1-risk/sub", "purpose": "新目标"},
+         "title": "新标题", "unit": "1-risk/sub", "purpose": "新目标", "tier": "adr"},
         {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new",
-         "title": "目录整理", "unit": "docs/"},
+         "title": "目录整理", "unit": "docs/", "scope": "hidden"},  # legacy scope ignored on read
         {"ts": "2026-10-02T11:00", "by": "h", "task": "T-2", "type": "task.update",
-         "scope": "hidden"},
+         "tier": "archived"},
     ]
     tasks = mod.build_tasks(events)
     assert tasks["T-1"]["title"] == "新标题"
     assert tasks["T-1"]["unit"] == "1-risk/sub"
     assert tasks["T-1"]["contract"]["purpose"] == "新目标"
+    assert tasks["T-1"]["tier"] == "adr"
+    assert tasks["T-2"]["tier"] == "archived"
 
     page = mod.index_page(tasks, [("1-risk", "风险量化")])
-    board_part, hidden_part = page.split('id="kb-hidden"')
-    assert "新标题" in board_part
-    assert "目录整理" not in board_part                           # hidden task omitted from board columns
-    assert "进行中 1" in page                                     # hidden task excluded from header counts
-    assert "推理链" not in board_part                             # task.update does not pollute card reasoning chain
-    assert "已隐藏 1" in page and "恢复显示" in hidden_part       # hidden task sits in collapsed recovery panel
+    assert "新标题" in page and "目录整理" in page
+    assert "进行中 1" in page                                     # header counts focus on adr + rfc
+    assert 'class="kc-chain"' not in page                         # task.update does not pollute card reasoning chain
+    assert "ADR 已定案 1" in page and "已退役 1" in page
+    assert 'id="kb-hidden"' not in page                           # legacy hidden panel removed
 
     events.append({"ts": "2026-10-03T10:00", "by": "h", "task": "T-2",
-                   "type": "task.update", "scope": "internal"})
+                   "type": "task.update", "tier": "rfc"})
     restored = mod.build_tasks(events)
-    restored_html = mod.index_page(restored, [("1-risk", "风险量化")])
-    assert "目录整理" in restored_html and "已隐藏" not in restored_html
+    assert restored["T-2"]["tier"] == "rfc"
 
 
 def test_config_example_trivial_gate_blocks_housekeeping():
@@ -541,11 +544,293 @@ def test_editable_server_crud_roundtrip(tmp_path):
         assert tasks[tid]["content"] == "等待数据源确认"
         assert tasks[tid]["deliverables"] == [{"label": "文档", "url": "https://example.com/spec"}]
 
-        # hide then restore
-        post(f"/api/tasks/{tid}/update", {"scope": "hidden"})
-        assert mod.build_tasks(mod.load_events(root))[tid]["scope"] == "hidden"
-        post(f"/api/tasks/{tid}/update", {"scope": "internal"})
-        assert mod.build_tasks(mod.load_events(root))[tid]["scope"] == "internal"
+        # archive then promote to adr via UI API (human)
+        post(f"/api/tasks/{tid}/update", {"tier": "archived"})
+        assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "archived"
+        post(f"/api/tasks/{tid}/update", {"tier": "adr"})
+        assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "adr"
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_tier_promotion_gate_projection_and_doctor(tmp_path, capsys):
+    repo = tmp_path / "proj"
+    (repo / "docs" / "1-risk" / "spikes").mkdir(parents=True)
+    root = repo / ".whylog"
+
+    # Default tier is spike
+    mod.main(["--root", str(root), "add", "task", "--title", "探索新源", "--unit", "1-risk"])
+    tid = mod.resolve_task_ref(root, "@last")
+    assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "spike"
+
+    # Agent cannot promote to adr without --user-approved
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--root", str(root), "add", "update", "--task", tid,
+                  "--tier", "adr", "--by", "claude-code"])
+    assert "晋升权在用户" in str(exc.value)
+
+    # Agent succeeds with --user-approved
+    mod.main(["--root", str(root), "add", "update", "--task", tid,
+              "--tier", "adr", "--by", "claude-code", "--user-approved",
+              "--deliverable", "探索稿|docs/1-risk/spikes/demo.md"])
+    assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "adr"
+
+    # Automatic read-only projection written to docs/DELIVERY_STATUS.md
+    proj_md = (repo / "docs" / "DELIVERY_STATUS.md").read_text(encoding="utf-8")
+    assert "AUTO-GENERATED" in proj_md
+    assert "探索新源" in proj_md and "docs/1-risk/spikes/demo.md" in proj_md
+
+    # delivery CLI outputs grouped tiers
+    capsys.readouterr()
+    mod.main(["--root", str(root), "delivery", "--tier", "adr"])
+    out = capsys.readouterr().out
+    assert "ADR · 已定案 (1)" in out and "探索新源" in out
+
+    # doctor warns when an adr card links to a spikes/ path
+    capsys.readouterr()
+    mod.run_doctor(root, repo)
+    doc_out = capsys.readouterr().out
+    assert "tier/path mismatch" in doc_out and "docs/1-risk/spikes/demo.md" in doc_out
+
+
+def test_inline_scripts_pass_js_syntax_check(tmp_path):
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    events = [
+        {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
+         "title": "t", "unit": "0-data", "deliverables": [{"label": "d", "url": "outputs/a.html"}]},
+    ]
+    tasks = mod.build_tasks(events)
+    pages = [
+        ("index", mod.index_page(tasks, [("0-data", "数据基建")])),
+        ("task", mod.task_page(tasks["T-1"], tasks, stages=[("0-data", "数据基建")])),
+    ]
+    for name, page in pages:
+        for i, script in enumerate(re.findall(r"<script>(.*?)</script>", page, re.S)):
+            js_file = tmp_path / f"{name}_{i}.js"
+            js_file.write_text(script, encoding="utf-8")
+            r = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+            assert r.returncode == 0, f"{name} script[{i}] failed node --check:\n{r.stderr}"
+
+
+def test_card_content_skips_decision_prefix():
+    events = [
+        {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
+         "title": "归置任务", "unit": "0-data", "purpose": "统一归置项目文档"},
+        {"ts": "2026-10-01T10:05", "by": "h", "task": "T-1", "type": "option",
+         "option_id": "C", "text": "方案C"},
+        {"ts": "2026-10-01T10:10", "by": "h", "task": "T-1", "type": "decision",
+         "chosen": "C", "rationale": "收紧入库范围"},
+    ]
+    tasks = mod.build_tasks(events)
+    html = mod.index_page(tasks, [("0-data", "数据基建")])
+    assert "kc-dec-mark" not in html and "◆ 选 " not in html
+    assert '<p class="kc-sum" title="统一归置项目文档">统一归置项目文档</p>' in html
+    assert "收紧入库范围" in html                                  # decision still available in reasoning chain
+
+
+def test_queue_lifecycle_claim_submit_approve_and_unclaim(tmp_path):
+    root = tmp_path / "proj" / ".whylog"
+    mod.append_event(root, {"ts": "2026-12-01T09:00", "by": "human", "task": "T-20261201-1",
+                            "type": "task.new", "title": "待办任务A", "unit": "0-data",
+                            "deliverables": [{"label": "旧文档", "url": "docs/old.md"}]})
+    mod.append_event(root, {"ts": "2026-12-01T09:01", "by": "human", "task": "T-20261201-1",
+                            "type": "status", "state": "todo"})
+    mod.append_event(root, {"ts": "2026-12-01T09:02", "by": "human", "task": "T-20261201-2",
+                            "type": "task.new", "title": "已完成任务B", "unit": "1-risk"})
+    mod.append_event(root, {"ts": "2026-12-01T09:03", "by": "human", "task": "T-20261201-2",
+                            "type": "status", "state": "done"})
+
+    # list todo & unassigned only
+    todos = mod.list_tasks(root, status="todo", unassigned_only=True)
+    assert [t["id"] for t in todos] == ["T-20261201-1"]
+
+    # claim works, second agent rejected, same agent idempotent, force takeover works
+    claimed = mod.claim_task(root, "T-20261201-1", by="antigravity", note="开始处理")
+    assert claimed["status"] == "in_progress" and claimed["assignee"] == "antigravity"
+    with pytest.raises(ValueError, match="已被 antigravity 认领"):
+        mod.claim_task(root, "T-20261201-1", by="claude-code")
+    same = mod.claim_task(root, "T-20261201-1", by="antigravity")
+    assert same["assignee"] == "antigravity"
+    taken = mod.claim_task(root, "T-20261201-1", by="claude-code", force=True)
+    assert taken["assignee"] == "claude-code"
+
+    # unclaim releases back to blocked and clears assignee
+    unclaimed = mod.unclaim_task(root, "T-20261201-1", by="claude-code", state="blocked", note="缺权限")
+    assert unclaimed["status"] == "blocked" and unclaimed["assignee"] == ""
+
+    # re-claim and submit -> pending_review with union-merged deliverables (no trivial-gate failure)
+    mod.claim_task(root, "T-20261201-1", by="antigravity")
+    submitted = mod.submit_task(
+        root, "T-20261201-1", by="antigravity",
+        content="完成 UI 重构与结果验证",
+        deliverables=[{"label": "报告", "url": "outputs/report.md"}],
+        note="请验收",
+    )
+    assert submitted["status"] == "pending_review"
+    assert submitted["assignee"] == "antigravity"
+    assert [d["url"] for d in submitted["deliverables"]] == ["docs/old.md", "outputs/report.md"]
+
+    # claiming pending_review or done is rejected without force
+    with pytest.raises(ValueError, match="待验收"):
+        mod.claim_task(root, "T-20261201-1", by="other")
+    with pytest.raises(ValueError, match="已完成"):
+        mod.claim_task(root, "T-20261201-2", by="other")
+
+    # approve requires human or user_approved=True
+    with pytest.raises(ValueError, match="验收权在用户"):
+        mod.approve_task(root, "T-20261201-1", by="antigravity", user_approved=False)
+    done = mod.approve_task(root, "T-20261201-1", by="human", note="通过")
+    assert done["status"] == "done"
+
+
+def test_dual_view_kanban_status_board_and_review_controls():
+    events = [
+        {"ts": "2026-12-01T10:00", "by": "human", "task": "T-1", "type": "task.new",
+         "title": "待认领卡", "unit": "0-data"},
+        {"ts": "2026-12-01T10:01", "by": "human", "task": "T-1", "type": "status", "state": "todo"},
+        {"ts": "2026-12-01T10:02", "by": "human", "task": "T-2", "type": "task.new",
+         "title": "待验收卡", "unit": "0-data", "assignee": "antigravity"},
+        {"ts": "2026-12-01T10:03", "by": "antigravity", "task": "T-2", "type": "status",
+         "state": "pending_review", "assignee": "antigravity"},
+    ]
+    tasks = mod.build_tasks(events)
+    html = mod.index_page(tasks, [("0-data", "数据基建")])
+    assert 'data-v="module">按模块' in html
+    assert 'data-v="status">按状态' in html
+    assert 'id="kb-status-board" hidden' in html
+    assert 'data-f="claimable">待认领' in html
+    assert 'class="kc-pill is-assignee" title="认领者">@antigravity</span>' in html
+    assert 'js-approve-task' in html and '✓ 验收通过' in html
+    assert 'js-reject-task' in html and '↩ 退回待办' in html
+    assert 'id="task-presets"' in html and '补录已完成' in html
+    assert 'id="task-assignee"' in html
+
+
+def test_server_queue_api_endpoints(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    root = tmp_path / "proj" / ".whylog"
+    root.mkdir(parents=True)
+    srv = mod.create_server(root, "127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def get(path):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}") as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        def post(path, payload):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                assert resp.status == 200
+                return json.loads(resp.read().decode("utf-8"))
+
+        # default status via /api/tasks is now todo
+        tid = post("/api/tasks", {"title": "API任务", "unit": "0-data"})["id"]
+        assert get("/api/tasks?status=todo&unassigned=1")["tasks"][0]["id"] == tid
+        assert get(f"/api/tasks/{tid}")["task"]["status"] == "todo"
+
+        claimed = post(f"/api/tasks/{tid}/claim", {"by": "antigravity"})
+        assert claimed["task"]["status"] == "in_progress"
+        assert claimed["task"]["assignee"] == "antigravity"
+
+        submitted = post(f"/api/tasks/{tid}/submit", {
+            "by": "antigravity",
+            "content": "完成",
+            "deliverables": [{"label": "结果", "url": "outputs/r.md"}],
+        })
+        assert submitted["task"]["status"] == "pending_review"
+
+        unclaimed = post(f"/api/tasks/{tid}/unclaim", {"by": "human", "state": "todo"})
+        assert unclaimed["task"]["status"] == "todo" and unclaimed["task"]["assignee"] == ""
+
+        approved = post(f"/api/tasks/{tid}/approve", {"note": "LGTM"})
+        assert approved["task"]["status"] == "done"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_antigravity_hooks_and_doctor(tmp_path, capsys):
+    import io
+
+    repo = tmp_path / "proj"
+    root = repo / ".whylog"
+    plugin_dir = repo / ".agents" / "plugins" / "chain-of-why"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "hooks.json").write_text(
+        json.dumps({"chain-of-why": {"SessionStart": [{"command": "python3 ../../../scripts/render_tasklog.py hook antigravity session-start"}]}}),
+        encoding="utf-8",
+    )
+
+    # empty store -> {}
+    old_stdin = __import__("sys").stdin
+    try:
+        __import__("sys").stdin = io.StringIO(json.dumps({"cwd": str(repo)}))
+        mod.run_antigravity_hook(root, "session-start")
+        assert json.loads(capsys.readouterr().out) == {}
+
+        # with todo task -> strict injectSteps protojson
+        mod.append_event(root, {"ts": "2026-12-01T10:00", "by": "human", "task": "T-20261201-1",
+                                "type": "task.new", "title": "待认领项", "unit": "0-data"})
+        mod.append_event(root, {"ts": "2026-12-01T10:00", "by": "human", "task": "T-20261201-1",
+                                "type": "status", "state": "todo"})
+        __import__("sys").stdin = io.StringIO(json.dumps({"cwd": str(repo)}))
+        mod.run_antigravity_hook(root, "session-start")
+        out = json.loads(capsys.readouterr().out)
+        assert "injectSteps" in out
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "待认领 1 项" in msg and "待认领项" in msg
+
+        # stop hook: continuationActive guard returns {}
+        tp = tmp_path / "agy.jsonl"
+        tp.write_text('{"role":"user","content":"敲定方案 B"}\n', encoding="utf-8")
+        # make chain.jsonl look stale
+        cf = mod.chain_file(root)
+        old_t = __import__("time").time() - 7200
+        __import__("os").utime(cf, (old_t, old_t))
+        __import__("sys").stdin = io.StringIO(json.dumps({
+            "cwd": str(repo), "conversationId": "conv1", "transcriptPath": str(tp),
+            "terminationReason": "NO_TOOL_CALL", "continuationActive": True,
+        }))
+        mod.run_antigravity_hook(root, "stop")
+        assert json.loads(capsys.readouterr().out) == {}
+
+        # stop hook: fires once with decision=continue, second time {}
+        __import__("sys").stdin = io.StringIO(json.dumps({
+            "cwd": str(repo), "conversationId": "conv1", "transcriptPath": str(tp),
+            "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+        }))
+        mod.run_antigravity_hook(root, "stop")
+        out1 = json.loads(capsys.readouterr().out)
+        assert out1["decision"] == "continue" and "敲定" in out1["reason"]
+
+        __import__("sys").stdin = io.StringIO(json.dumps({
+            "cwd": str(repo), "conversationId": "conv1", "transcriptPath": str(tp),
+            "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+        }))
+        mod.run_antigravity_hook(root, "stop")
+        assert json.loads(capsys.readouterr().out) == {}
+    finally:
+        __import__("sys").stdin = old_stdin
+
+    mod.run_doctor(root, repo)
+    doc_out = capsys.readouterr().out
+    assert "hooks wired: Antigravity" in doc_out
+

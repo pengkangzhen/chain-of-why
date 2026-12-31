@@ -32,18 +32,20 @@
 |---|---|---|
 | **模块列**（如网络层 / 风险量化…） | `config.json` 的 `stages` 按序排布（含 0 项阶段，保持骨架可见） | 对应项目各研究/工程模块；无配置时自动按 `unit` 前缀分列 |
 | **未分组**（最左侧，有则显示） | `unit` 未匹配任何已配置阶段 | 跨模块或暂未归类的任务 |
-| **项目外**（最右侧，琥珀色，有则显示） | `scope=external` | 另一项目自己的主线，与本项目平行推进 |
+| **生命周期筛选（`tier`）** | 顶部 `ADR 已定案 / RFC 提案 / Spike 探索 / 已退役` 芯片（默认勾选 `ADR + RFC`） | 将正式采纳资产与内部探索/退役记录彻底隔离，一键开关查看 |
 
-- **每张任务卡片包含 5 个核心字段**：
+- **每张任务卡片包含 5 个核心字段 + 认领者角标**：
   1. **任务名称**（`title`，点击进入 `T-*.html` 因果树详情页）
   2. **状态**（5 态：`未完成 todo` / `进行中 in_progress` / `待验收 pending_review` / `阻塞 blocked` / `已完成 done`；历史 JSONL 中的旧状态 `active/decided/promoted/dropped` 在读取时自动归一化）
   3. **所属模块**（列归属 + 卡片角标显式展示）
-  4. **内容**（`content`；未单独填写时自动从「最新有效裁决 → 最新发现 → 问题入口 → 契约目的」提炼）
+  4. **内容**（`content`；未单独填写时自动从「最新发现 → 问题入口 → 契约目的」提炼）
   5. **交付物链接**（`deliverables`：支持在线 URL 与本地图表/文档如 `outputs/fig.html`、`*.pdf`、`*.png`、`*.md`；`serve` 模式下通过 `/files/` 安全直链预览，静态页使用相对路径）
-- **列内排序**：按最近活动时间倒序排列；
-- **顶部筛选栏**：支持全文搜索、5 态计数点击筛选、`未完结 / 有交付物 / 问题 / 调研 / 原因 / 实证 / 方案 / 裁决 / 衔接` 芯片过滤，以及一键「隐藏空列」。
-- **排除非模块整理任务**：目录归位、文档结构调整等与业务开发无关的任务，在 `config.json` 的 `wordlists.trivial` 中默认拦截；已入账的旧任务可通过 `scope=hidden`（CLI 或看板卡片上的 `⊘` 按钮）从看板隐藏，事件仍保留在 `chain.jsonl` 中且可随时恢复。
-- **统一本地看板**：不区分「静态看板 / 可编辑看板」——只有一个看板。运行 `render --open`（或 `serve --open`）启动本地服务并打开（仅监听 `127.0.0.1`），支持在网页内直接**新增 / 重命名 / 拖拽排序 / 删除模块**（写回 `configs/tasklog/config.json`，删除模块时该列任务自动落入「未分组」），以及**新增 / 编辑 / 拖拽移列 / 隐藏 / 恢复任务卡片**（全部以 append-only 事件写入 `chain.jsonl`）；直接 `render` 也会同步生成同一份 `.whylog/view/*.html` 文件。
+  6. **认领者**（`assignee`：如 `@antigravity` / `@human`，用于区分待认领卡片与已认领卡片）
+- **双视图一键切换**：顶部提供 `按模块` / `按状态` 切换（偏好保存在 `localStorage`）。「按状态」视图固定呈现 `未完成 → 进行中 → 待验收 → 阻塞 → 已完成` 五列，拖拽卡片即可流转状态；`待验收` 卡片底部内置 `✓ 验收通过` 与 `↩ 退回待办` 快捷按钮。
+- **手动添加预设**：新增卡片弹窗顶部提供 `待完成任务 (todo)` / `进行中 (in_progress)` / `补录已完成 (done)` 快捷预设，方便随时创建待 AI 认领的卡片或补录已完成工作。
+- **顶部筛选栏**：支持生命周期芯片（`ADR 已定案 / RFC 提案 / Spike 探索 / 已退役`，默认勾选 `ADR + RFC`）、全文搜索、5 态计数点击筛选、`未完结 / 待认领 / 有交付物 / 问题 / 调研 / 原因 / 实证 / 方案 / 裁决 / 衔接` 芯片过滤，以及一键「隐藏空列」。
+- **生命周期与交付边界自动投影**：每张卡片采用 `state`（执行进度）× `tier`（`adr / rfc / spike / archived`）二维正交模型。新建任务默认 `spike`（内部探索）；AI 通过 CLI / MCP 晋升为 `adr` 必须带 `--user-approved` / `user_approved=true` 见证用户拍板。每次 `render` 若项目存在 `docs/` 目录，会自动刷新只读投影 `docs/DELIVERY_STATUS.md`；可用 `render_tasklog.py delivery` 一键查看交付边界，并在 `doctor` 中自动校验 `adr` 卡片与 `spikes/`、`rfc/`、`archive/` 目录的一致性。
+- **统一本地看板**：不区分「静态看板 / 可编辑看板」——只有一个看板。运行 `render --open`（或 `serve --open`）启动本地服务并打开（仅监听 `127.0.0.1`），支持在网页内直接**新增 / 重命名 / 拖拽排序 / 删除模块**（写回 `configs/tasklog/config.json`，删除模块时该列任务自动落入「未分组」），以及**新增 / 编辑 / 拖拽移列 / 切换生命周期 / 归档退役任务卡片**（全部以 append-only 事件写入 `chain.jsonl`）；直接 `render` 也会同步生成同一份 `.whylog/view/*.html` 文件。
 
 ## Quick start
 
@@ -74,11 +76,27 @@ python3 scripts/render_tasklog.py serve --open
 # 6. CLI 管理模块与任务属性
 python3 scripts/render_tasklog.py stage ls
 python3 scripts/render_tasklog.py stage add --label "数据基建" --key "0-data" --question "数据如何获取？"
-python3 scripts/render_tasklog.py add update --task T-20261105-1 --scope hidden
+python3 scripts/render_tasklog.py add update --task T-20261105-1 --tier archived
+python3 scripts/render_tasklog.py delivery --tier adr,rfc
 
 # 7. 体检（钩子层静默失败的可视化）
 python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock 健康检查
+# 8. AI 队列与认领工作流（供人 / CLI Agent 调用）
+python3 scripts/render_tasklog.py ls --status todo --unassigned --json
+python3 scripts/render_tasklog.py show T-20261105-1 --json
+python3 scripts/render_tasklog.py claim T-20261105-1 --by antigravity
+python3 scripts/render_tasklog.py submit T-20261105-1 --by antigravity --content "完成" --deliverable "报告|outputs/report.md"
+python3 scripts/render_tasklog.py unclaim T-20261105-1 --state blocked --note "等待补充数据"
+python3 scripts/render_tasklog.py approve T-20261105-1 --by human
 ```
+
+## Antigravity APP 接入（Plugin：MCP + Skill + Hooks）
+
+仓库内置纯标准库、零依赖的工作区插件 `.agents/plugins/chain-of-why/`，打开项目即可自动发现：
+
+- **MCP Server**（`scripts/mcp_server.py`）：暴露 8 个强类型工具（`why_list_tasks` / `why_get_task` / `why_create_task` / `why_claim_task` / `why_unclaim_task` / `why_log_event` / `why_submit_task` / `why_approve_task`），通过 newline-delimited JSON-RPC 2.0 stdio 与 Antigravity 通信。
+- **Skill**（`.agents/plugins/chain-of-why/skills/chain-of-why/SKILL.md`）：规定完整认领流程——先查待认领 (`todo`) → 读详情 → `claim` → 执行留痕 → **`submit` 提交到 `pending_review`（待验收）**，裁决权与验收权始终保留给用户。
+- **Hooks**（`.agents/plugins/chain-of-why/hooks.json`）：`SessionStart` 自动注入当前待认领与未结任务摘要；`Stop` 在检测到未落账裁决信号时提醒一次（`render_tasklog.py hook antigravity session-start|stop`）。
 
 项目目标行：自动提取 `AGENTS.md`（或 `CLAUDE.md`）「## 项目概况」首段显示在总览页——引用而非复制，不制造第二份事实源。
 
@@ -86,15 +104,15 @@ python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock 健�
 
 | type | 必填 | 可选 | 含义 |
 |---|---|---|---|
-| task.new | title, unit | parent, purpose, input, action, output, scope, content, deliverables | 建任务（ID=T-YYYYMMDD-N；scope=external 落项目外列，scope=hidden 不进看板） |
-| task.update | （title/unit/scope/purpose/content/deliverables 至少一项） | title, unit, scope, purpose, content, deliverables | 追加修正标题/模块/可见性/目标/内容/交付物（看板编辑与拖拽均写此事件） |
+| task.new | title, unit | parent, purpose, input, action, output, tier, content, deliverables, assignee | 建任务（ID=T-YYYYMMDD-N；tier 默认 spike，直接建 adr 须 --user-approved） |
+| task.update | （title/unit/tier/purpose/content/deliverables/assignee 至少一项） | title, unit, tier, purpose, content, deliverables, assignee | 追加修正标题/模块/生命周期/目标/内容/交付物/认领者（看板编辑与拖拽均写此事件） |
 | obs | text | evidence | 问题入口 |
 | finding | text, kind | evidence | 发现（封闭三源 kind：survey 调研=外部考察 / cause 原因=内部诊断 / trial 实证=实验测量） |
 | option | option_id, text | effect, cost, ref | 备选方案（ref=所治原因的 ts，视图挂树） |
 | decision | chosen, rationale | paper_line, system_line, supersedes | 裁决（双口径强制成字段；agent 记录须 `--user-approved` 见证用户拍板） |
 | impact | text | | 改动与接口影响 |
 | link | to, why | | 跨任务衔接 |
-| status | state | note, method_doc, scope | active/decided/promoted/dropped；`--scope external` 复核项目归属 |
+| status | state | note, method_doc, tier, assignee | 5 态：`todo/in_progress/pending_review/blocked/done`；可同步更新 `--tier`（晋升 `adr` 须 `--user-approved`） |
 | note | text | | 人类批注（--by human） |
 
 `@last` = 最新任务；回填历史用 `--ts 2026-10-17T21:00`（任务 ID 日期随之）。
@@ -181,17 +199,19 @@ A module-column Kanban view: each configured stage gets its own column (header w
 |---|---|---|
 | **Module columns** | `stages` from `config.json` in order (empty stages stay visible to show the project skeleton) | one column per research/engineering module; zero-config mode derives columns from `unit` prefixes |
 | **Ungrouped (`未分组`)** | leftmost column (shown when non-empty) for units outside configured stages | cross-cutting or uncategorized tasks |
-| **External (`项目外`)** | rightmost amber column (shown when `scope=external` tasks exist) | another project's own thread running in parallel |
+| **Lifecycle filter (`tier`)** | top `ADR / RFC / Spike / Archived` toggle pills (default `ADR + RFC`) | cleanly separates formally adopted deliverables from exploratory spikes and archived records |
 
-- **Five required fields on every task card**:
+- **Five required fields + assignee badge on every task card**:
   1. **Title** (`title`, links to `T-*.html` causal tree detail page)
   2. **Status** (5 states: `todo` 未完成 / `in_progress` 进行中 / `pending_review` 待验收 / `blocked` 阻塞 / `done` 已完成; legacy `active/decided/promoted/dropped` events normalize automatically on read)
   3. **Module** (column grouping + explicit module pill on the card)
-  4. **Content** (`content`; falls back to latest live decision → latest finding → latest observation → contract purpose when unset)
+  4. **Content** (`content`; falls back to latest finding → latest observation → contract purpose when unset)
   5. **Deliverable links** (`deliverables`: external URLs or local charts/docs like `outputs/fig.html`, `*.pdf`, `*.png`, `*.md`; served safely via `/files/` in `serve` mode and relative links in static views)
-- **In-column ordering**: sorted by latest activity first;
-- **Sticky filter bar**: full-text search, clickable 5-state counters, `未完结 / 有交付物` and role filter chips, and a one-click "hide empty columns" toggle.
-- **Hide non-module housekeeping**: directory reorganization / doc-tree chores are blocked by default via `wordlists.trivial` in `config.json`; existing entries can be hidden from the board with `scope=hidden` (via CLI or the `⊘` card button) while remaining intact in `chain.jsonl` and restorable anytime.
+  6. **Assignee** (`assignee`: e.g. `@antigravity` / `@human`, distinguishing claimable vs. claimed cards)
+- **Dual view switcher**: toggle between `按模块` (by module) and `按状态` (by workflow status: `todo → in_progress → pending_review → blocked → done`), persisted in `localStorage`. `pending_review` cards expose inline `✓ 验收通过` (approve) and `↩ 退回待办` (return to queue) buttons.
+- **Quick creation presets**: the add-card modal offers one-click presets for `待完成任务 (todo)` / `进行中 (in_progress)` / `补录已完成 (done)`.
+- **Sticky filter bar**: full-text search, clickable 5-state counters, `未完结 / 待认领 / 有交付物` and role filter chips, and a one-click "hide empty columns" toggle.
+- **Lifecycle boundary & delivery projection**: every task carries two orthogonal dimensions — `state` (execution) × `tier` (`adr / rfc / spike / archived`, defaulting to `spike`). Agent promotion to `adr` requires `--user-approved` / `user_approved=true`. When `docs/` exists, `render` automatically regenerates a read-only `docs/DELIVERY_STATUS.md` projection; `render_tasklog.py delivery` prints the boundary on CLI and `doctor` verifies tier-vs-path consistency (`spikes/`, `rfc/`, `archive/`).
 - **One unified local board**: no separate static vs. editable views. `render --open` (or `serve --open`) launches the local server (`127.0.0.1` only) with **add / rename / drag-reorder / delete modules** (saved to `configs/tasklog/config.json`; deleting a module moves its cards to `未分组`) and **add / edit / drag-move / hide / restore cards** (append-only events in `chain.jsonl`); plain `render` writes the exact same HTML to `.whylog/view/*.html`.
 
 ## Quick start
@@ -223,7 +243,8 @@ python3 scripts/render_tasklog.py serve --open
 # 6. manage modules and task visibility via CLI
 python3 scripts/render_tasklog.py stage ls
 python3 scripts/render_tasklog.py stage add --label "Data" --key "0-data" --question "Where does data come from?"
-python3 scripts/render_tasklog.py add update --task T-20261105-1 --scope hidden
+python3 scripts/render_tasklog.py add update --task T-20261105-1 --tier archived
+python3 scripts/render_tasklog.py delivery --tier adr,rfc
 
 # 7. health check (makes silent hook failures visible)
 python3 scripts/render_tasklog.py doctor   # store/views/hooks/config/lock
@@ -235,15 +256,15 @@ The project goal line is extracted automatically from the first paragraph under 
 
 | type | required | optional | meaning |
 |---|---|---|---|
-| task.new | title, unit | parent, purpose, input, action, output, scope, content, deliverables | create a task (id auto T-YYYYMMDD-N; scope=external -> external column; scope=hidden -> excluded from board) |
-| task.update | (at least one of title/unit/scope/purpose/content/deliverables) | title, unit, scope, purpose, content, deliverables | append-only update for title, module, visibility, purpose, content, or deliverables |
+| task.new | title, unit | parent, purpose, input, action, output, tier, content, deliverables, assignee | create a task (id auto T-YYYYMMDD-N; tier defaults to spike; adr requires --user-approved for agents) |
+| task.update | (at least one of title/unit/tier/purpose/content/deliverables/assignee) | title, unit, tier, purpose, content, deliverables, assignee | append-only update for title, module, lifecycle tier, purpose, content, deliverables, or assignee |
 | obs | text | evidence | problem entry |
 | finding | text, kind | evidence | finding (closed triad: survey = external scan / cause = internal diagnosis / trial = empirical measurement) |
 | option | option_id, text | effect, cost, ref | an option (ref = ts of the cause it addresses; hangs under it in the tree) |
 | decision | chosen, rationale | paper_line, system_line, supersedes | the ruling (dual-track fields; agents need `--user-approved` to witness the user's call) |
 | impact | text | | impact and interface notes |
 | link | to, why | | cross-task link |
-| status | state | note, method_doc, scope | active/decided/promoted/dropped; `--scope external` re-affirms project scope |
+| status | state | note, method_doc, tier, assignee | 5 states (`todo/in_progress/pending_review/blocked/done`); optional `--tier` update (`adr` requires `--user-approved`) |
 | note | text | | human annotation (--by human) |
 
 `@last` = the newest task; backfill history with `--ts 2026-10-17T21:00` (the task id date follows).

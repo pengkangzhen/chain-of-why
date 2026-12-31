@@ -8,7 +8,7 @@ receives an automatic commit after every add.
 
 Usage (repo root):
   uv run --no-sync python scripts/render_tasklog.py add task --title "..." --unit "..." [--parent ID]
-      [--purpose ... --input ... --action ... --output ...]
+      [--tier {spike,rfc,adr,archived}] [--purpose ... --input ... --action ... --output ...]
   uv run --no-sync python scripts/render_tasklog.py add obs     --task @last --text "..."
   uv run --no-sync python scripts/render_tasklog.py add finding --task @last --text "..." --kind {survey,cause,trial} [--evidence path]
   uv run --no-sync python scripts/render_tasklog.py add option  --task @last --opt-id A --text "..." [--effect ... --cost ...]
@@ -17,10 +17,11 @@ Usage (repo root):
   uv run --no-sync python scripts/render_tasklog.py add impact  --task @last --text "..."
   uv run --no-sync python scripts/render_tasklog.py add link    --task @last --to ID --why "..."
   uv run --no-sync python scripts/render_tasklog.py add status  --task @last --state {in_progress,pending_review,blocked,todo,done}
-      [--note ... --method-doc doc#anchor]
+      [--tier {spike,rfc,adr,archived}] [--note ... --method-doc doc#anchor]
   uv run --no-sync python scripts/render_tasklog.py add note    --task @last --text "..."
-  uv run --no-sync python scripts/render_tasklog.py add update  --task @last [--title ... --unit ... --scope ... --purpose ... --content ... --deliverable "名称|路径或URL"]
+  uv run --no-sync python scripts/render_tasklog.py add update  --task @last [--title ... --unit ... --tier ... --purpose ... --content ... --deliverable "名称|路径或URL"]
   uv run --no-sync python scripts/render_tasklog.py stage {ls,add,update,rm,reorder} ...
+  uv run --no-sync python scripts/render_tasklog.py delivery [--tier adr,rfc] [--json]
   uv run --no-sync python scripts/render_tasklog.py render [--open]
   uv run --no-sync python scripts/render_tasklog.py serve [--host 127.0.0.1] [--port 8765] [--open]
   uv run --no-sync python scripts/render_tasklog.py brief    # print open tasks + RUNLOG drift (SessionStart hook)
@@ -45,7 +46,7 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,6 +57,20 @@ STATUS_ZH = {
     "pending_review": "待验收",
     "blocked": "阻塞",
     "done": "已完成",
+}
+TIERS = ("adr", "rfc", "spike", "archived")
+DEFAULT_TIER = "spike"
+TIER_ZH = {
+    "adr": "ADR · 已定案",
+    "rfc": "RFC · 待评审",
+    "spike": "Spike · 探索",
+    "archived": "已退役",
+}
+TIER_SHORT_ZH = {
+    "adr": "ADR 已定案",
+    "rfc": "RFC 提案",
+    "spike": "Spike 探索",
+    "archived": "已退役",
 }
 _LEGACY_STATUS = {
     "active": "in_progress",
@@ -71,6 +86,15 @@ _LINKABLE_EXTS = (
 
 def _norm_status(state: str) -> str:
     return _LEGACY_STATUS.get(state, state)
+
+
+def _norm_tier(raw: str | None, *, default: str = DEFAULT_TIER) -> str:
+    if raw is None or not str(raw).strip():
+        return default
+    t = str(raw).strip().lower()
+    if t not in TIERS:
+        raise ValueError(f"非法生命周期 tier：{raw}（可选：{', '.join(TIERS)}）")
+    return t
 
 
 def _parse_deliverable(item) -> dict[str, str]:
@@ -152,15 +176,15 @@ KIND_ZH = {"survey": "调研", "cause": "原因", "trial": "实证"}
 
 # event type -> (required payload keys, optional payload keys); meta keys: ts/by/task/type
 SCHEMA = {
-    "task.new": (["title", "unit"], ["parent", "purpose", "input", "action", "output", "scope", "content", "deliverables"]),
-    "task.update": ([], ["title", "unit", "scope", "purpose", "content", "deliverables"]),
+    "task.new": (["title", "unit"], ["parent", "purpose", "input", "action", "output", "tier", "content", "deliverables", "assignee"]),
+    "task.update": ([], ["title", "unit", "tier", "purpose", "content", "deliverables", "assignee"]),
     "obs": (["text"], ["evidence"]),
     "finding": (["text"], ["evidence", "kind"]),
     "option": (["option_id", "text"], ["effect", "cost", "ref"]),
     "decision": (["chosen", "rationale"], ["paper_line", "system_line", "supersedes"]),
     "impact": (["text"], []),
     "link": (["to", "why"], []),
-    "status": (["state"], ["note", "method_doc", "scope"]),
+    "status": (["state"], ["note", "method_doc", "tier", "assignee"]),
     "note": (["text"], []),
 }
 
@@ -197,8 +221,11 @@ def append_event(root: Path, ev: dict) -> None:
         raise SystemExit(f"[why] {ev['type']}: missing required {missing}")
     if ev["type"] == "task.update" and not any(
             k in ev and ev[k] is not None
-            for k in ("title", "unit", "scope", "purpose", "content", "deliverables")):
-        raise SystemExit("[why] task.update: requires at least one of title/unit/scope/purpose/content/deliverables")
+            for k in ("title", "unit", "tier", "purpose", "content", "deliverables", "assignee")):
+        raise SystemExit("[why] task.update: requires at least one of title/unit/tier/purpose/content/deliverables/assignee")
+    if "tier" in ev and ev["tier"] is not None:
+        if str(ev["tier"]) not in TIERS:
+            raise SystemExit(f"[why] invalid tier {ev['tier']!r} (allowed: {', '.join(TIERS)})")
     if "deliverables" in ev and ev["deliverables"] is not None:
         if not isinstance(ev["deliverables"], list):
             raise SystemExit("[why] deliverables must be a list")
@@ -249,9 +276,12 @@ def build_tasks(events: list[dict]) -> dict[str, dict]:
         t = ev.get("task")
         if ev["type"] == "task.new":
             delivs = [_parse_deliverable(d) for d in (ev.get("deliverables") or [])]
+            raw_tier = ev.get("tier")
+            tier = raw_tier if raw_tier in TIERS else DEFAULT_TIER
             tasks[t] = {"id": t, "title": ev["title"], "unit": ev.get("unit", ""),
                         "parent": ev.get("parent"), "ts0": ev["ts"], "ts1": ev["ts"],
-                        "scope": ev.get("scope"),
+                        "tier": tier,
+                        "assignee": str(ev.get("assignee") or "").strip(),
                         "content": ev.get("content") or "",
                         "deliverables": delivs,
                         "contract": {k: ev.get(k) for k in ("purpose", "input", "action", "output")},
@@ -263,15 +293,19 @@ def build_tasks(events: list[dict]) -> dict[str, dict]:
         task["ts1"] = max(task["ts1"], ev.get("ts", task["ts1"]))
         if ev["type"] == "status":
             task["status"] = _norm_status(ev["state"])
-            if ev.get("scope"):
-                task["scope"] = ev["scope"]
+            if ev.get("tier") in TIERS:
+                task["tier"] = ev["tier"]
+            if "assignee" in ev and ev["assignee"] is not None:
+                task["assignee"] = str(ev["assignee"]).strip()
         elif ev["type"] == "task.update":
             if ev.get("title"):
                 task["title"] = ev["title"]
             if "unit" in ev and ev["unit"] is not None:
                 task["unit"] = ev["unit"]
-            if ev.get("scope"):
-                task["scope"] = ev["scope"]
+            if ev.get("tier") in TIERS:
+                task["tier"] = ev["tier"]
+            if "assignee" in ev and ev["assignee"] is not None:
+                task["assignee"] = str(ev["assignee"]).strip()
             if "purpose" in ev and ev["purpose"] is not None:
                 task["contract"]["purpose"] = ev["purpose"]
             if "content" in ev and ev["content"] is not None:
@@ -285,6 +319,325 @@ def current_decision(task: dict) -> dict | None:
     superseded = {d.get("supersedes") for d in decs if d.get("supersedes")}
     live = [d for d in decs if d["ts"] not in superseded]
     return live[-1] if live else None
+
+def _effective_content_text(task: dict) -> str:
+    content = (task.get("content") or "").strip()
+    if content:
+        return content
+    finds = [e for e in task["events"] if e["type"] == "finding"]
+    if finds:
+        return str(finds[-1].get("text") or "").strip()
+    obs = [e for e in task["events"] if e["type"] == "obs"]
+    if obs:
+        return str(obs[-1].get("text") or "").strip()
+    return str(task["contract"].get("purpose") or "").strip()
+
+
+def _merge_deliverables(existing: list[dict], incoming: list) -> list[dict]:
+    merged: list[dict[str, str]] = [dict(d) for d in existing]
+    idx_by_url: dict[str, int] = {d["url"]: i for i, d in enumerate(merged)}
+    for raw in incoming:
+        parsed = _parse_deliverable(raw)
+        url = parsed["url"]
+        if url in idx_by_url:
+            merged[idx_by_url[url]] = parsed
+        else:
+            idx_by_url[url] = len(merged)
+            merged.append(parsed)
+    return merged
+
+
+def task_summary_dict(task: dict, tasks: dict, stages: list, *, include_events: bool = False) -> dict:
+    tid = task["id"]
+    st = task["status"]
+    tier = task.get("tier") or DEFAULT_TIER
+    out: dict = {
+        "id": tid,
+        "title": task["title"],
+        "status": st,
+        "status_zh": STATUS_ZH.get(st, st),
+        "tier": tier,
+        "tier_zh": TIER_ZH.get(tier, tier),
+        "unit": task["unit"],
+        "module": _module_label(task, stages),
+        "assignee": task.get("assignee") or "",
+        "content": task.get("content") or "",
+        "effective_content": _effective_content_text(task),
+        "purpose": task["contract"].get("purpose") or "",
+        "contract": dict(task["contract"]),
+        "deliverables": _effective_deliverables(task),
+        "ts0": task["ts0"],
+        "ts1": task["ts1"],
+        "parent": task.get("parent"),
+        "event_count": len([e for e in task["events"] if e["type"] not in ("task.new", "task.update")]),
+    }
+    if include_events:
+        out["events"] = list(task["events"])
+        out["current_decision"] = current_decision(task)
+        out["links_out"] = [
+            {"to": e["to"], "why": e.get("why", ""), "ts": e["ts"]}
+            for e in task["events"] if e["type"] == "link"
+        ]
+        out["links_in"] = [
+            {"from": x["id"], "why": e.get("why", ""), "ts": e["ts"]}
+            for x in tasks.values() for e in x["events"]
+            if e["type"] == "link" and e.get("to") == tid
+        ]
+    return out
+
+
+def list_tasks(
+    root: Path,
+    *,
+    status: str | None = None,
+    tier: str | None = None,
+    unit: str | None = None,
+    assignee: str | None = None,
+    unassigned_only: bool = False,
+    include_archived: bool = False,
+    include_done: bool = True,
+) -> list[dict]:
+    tasks = build_tasks(load_events(root))
+    stages = load_stages(_repo_for(root))
+    wanted_statuses: set[str] | None = None
+    if status:
+        wanted_statuses = set()
+        for raw_s in str(status).split(","):
+            s = _norm_status(raw_s.strip())
+            if not s:
+                continue
+            if s not in STATUSES:
+                raise ValueError(f"非法状态：{raw_s.strip()}（可选：{', '.join(STATUSES)}）")
+            wanted_statuses.add(s)
+    wanted_tiers: set[str] | None = None
+    if tier:
+        wanted_tiers = set()
+        for raw_t in str(tier).split(","):
+            t_val = raw_t.strip().lower()
+            if not t_val:
+                continue
+            if t_val not in TIERS:
+                raise ValueError(f"非法生命周期 tier：{raw_t.strip()}（可选：{', '.join(TIERS)}）")
+            wanted_tiers.add(t_val)
+    unit_prefix = ""
+    if unit:
+        u = str(unit).strip()
+        if u.startswith("docs/"):
+            u = u[len("docs/"):]
+        unit_prefix = u.strip("/")
+    out = []
+    for t in tasks.values():
+        t_tier = t.get("tier") or DEFAULT_TIER
+        if wanted_tiers is not None:
+            if t_tier not in wanted_tiers:
+                continue
+        elif not include_archived and t_tier == "archived":
+            continue
+        if wanted_statuses is not None:
+            if t["status"] not in wanted_statuses:
+                continue
+        elif not include_done and t["status"] == "done":
+            continue
+        if unit_prefix:
+            tu = t["unit"]
+            if tu.startswith("docs/"):
+                tu = tu[len("docs/"):]
+            tu = tu.strip("/")
+            if not (tu == unit_prefix or tu.startswith(unit_prefix + "/")):
+                continue
+        if unassigned_only and t.get("assignee"):
+            continue
+        if assignee is not None and assignee != "" and t.get("assignee") != assignee:
+            continue
+        out.append(t)
+    out.sort(key=lambda t: (t["ts1"], t["id"]), reverse=True)
+    return [task_summary_dict(t, tasks, stages) for t in out]
+
+
+def get_task_detail(root: Path, task_id: str) -> dict:
+    resolved = resolve_task_ref(root, task_id)
+    tasks = build_tasks(load_events(root))
+    if resolved not in tasks:
+        raise ValueError(f"未知任务：{resolved}")
+    stages = load_stages(_repo_for(root))
+    return task_summary_dict(tasks[resolved], tasks, stages, include_events=True)
+
+
+def claim_task(root: Path, task_id: str, *, by: str, note: str = "", force: bool = False) -> dict:
+    by = str(by or "").strip() or "antigravity"
+    lock = _acquire_add_lock(root)
+    try:
+        resolved = resolve_task_ref(root, task_id)
+        tasks = build_tasks(load_events(root))
+        if resolved not in tasks:
+            raise ValueError(f"未知任务：{resolved}")
+        task = tasks[resolved]
+        if task.get("tier") == "archived":
+            raise ValueError("任务已退役，无法认领")
+        if not force:
+            if task["status"] == "done":
+                raise ValueError("任务已完成，无法认领")
+            if task["status"] == "pending_review":
+                raise ValueError("任务处于待验收状态，请先验收或退回未完成")
+            cur_assignee = task.get("assignee") or ""
+            if task["status"] == "in_progress" and cur_assignee and cur_assignee != by:
+                raise ValueError(f"任务已被 {cur_assignee} 认领，如需接管请使用 --force")
+        ts = now_ts()
+        ev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status",
+                    "state": "in_progress", "assignee": by}
+        if note.strip():
+            ev["note"] = note.strip()
+        append_event(root, ev)
+        render_views(root)
+        inner_git_commit(root, f"claim {resolved} by {by}")
+        _update_runlog_marker(_repo_for(root), root)
+        return get_task_detail(root, resolved)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def unclaim_task(root: Path, task_id: str, *, by: str, state: str = "todo", note: str = "") -> dict:
+    by = str(by or "").strip() or "antigravity"
+    state = _norm_status(str(state or "todo").strip())
+    if state not in ("todo", "blocked"):
+        raise ValueError(f"释放认领仅支持 todo 或 blocked，收到：{state}")
+    lock = _acquire_add_lock(root)
+    try:
+        resolved = resolve_task_ref(root, task_id)
+        tasks = build_tasks(load_events(root))
+        if resolved not in tasks:
+            raise ValueError(f"未知任务：{resolved}")
+        ts = now_ts()
+        ev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status",
+                    "state": state, "assignee": ""}
+        if note.strip():
+            ev["note"] = note.strip()
+        append_event(root, ev)
+        render_views(root)
+        inner_git_commit(root, f"unclaim {resolved}")
+        _update_runlog_marker(_repo_for(root), root)
+        return get_task_detail(root, resolved)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def submit_task(
+    root: Path,
+    task_id: str,
+    *,
+    by: str,
+    content: str = "",
+    deliverables: list | None = None,
+    note: str = "",
+) -> dict:
+    by = str(by or "").strip() or "antigravity"
+    lock = _acquire_add_lock(root)
+    try:
+        resolved = resolve_task_ref(root, task_id)
+        tasks = build_tasks(load_events(root))
+        if resolved not in tasks:
+            raise ValueError(f"未知任务：{resolved}")
+        task = tasks[resolved]
+        ts = now_ts()
+        upd: dict = {}
+        if content and str(content).strip():
+            upd["content"] = str(content).strip()
+        if deliverables:
+            upd["deliverables"] = _merge_deliverables(task.get("deliverables") or [], deliverables)
+        if upd:
+            append_event(root, {"ts": ts, "by": by, "task": resolved, "type": "task.update", **upd})
+        ev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status",
+                    "state": "pending_review", "assignee": task.get("assignee") or by}
+        if note.strip():
+            ev["note"] = note.strip()
+        append_event(root, ev)
+        render_views(root)
+        inner_git_commit(root, f"submit {resolved}")
+        _update_runlog_marker(_repo_for(root), root)
+        return get_task_detail(root, resolved)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def approve_task(
+    root: Path,
+    task_id: str,
+    *,
+    by: str = "human",
+    note: str = "",
+    user_approved: bool = False,
+) -> dict:
+    by = str(by or "").strip() or "human"
+    if by != "human" and not user_approved:
+        raise ValueError("验收权在用户：agent 标记已完成须 user_approved=True（见证用户已明确确认验收）；请先使用 submit 提交待验收")
+    lock = _acquire_add_lock(root)
+    try:
+        resolved = resolve_task_ref(root, task_id)
+        tasks = build_tasks(load_events(root))
+        if resolved not in tasks:
+            raise ValueError(f"未知任务：{resolved}")
+        ts = now_ts()
+        ev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status", "state": "done"}
+        if note.strip():
+            ev["note"] = note.strip()
+        append_event(root, ev)
+        render_views(root)
+        inner_git_commit(root, f"approve {resolved}")
+        _update_runlog_marker(_repo_for(root), root)
+        return get_task_detail(root, resolved)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def log_task_event(
+    root: Path,
+    task_id: str,
+    ev_type: str,
+    payload: dict,
+    *,
+    by: str = "antigravity",
+    ts: str | None = None,
+    raw: bool = False,
+    user_approved: bool = False,
+) -> dict:
+    allowed_types = {"obs", "finding", "option", "decision", "impact", "link", "note", "update"}
+    if ev_type not in allowed_types:
+        raise ValueError(f"不支持的事件类型：{ev_type}（可选：{', '.join(sorted(allowed_types))}）")
+    lock = _acquire_add_lock(root)
+    try:
+        events = load_events(root)
+        known = {e["task"] for e in events if e["type"] == "task.new"}
+        resolved = resolve_task_ref(root, task_id)
+        if resolved not in known:
+            raise ValueError(f"未知任务：{resolved}")
+        schema_type = "task.update" if ev_type == "update" else ev_type
+        ev: dict = {"ts": norm_ts(ts), "by": str(by or "antigravity").strip(),
+                    "task": resolved, "type": schema_type}
+        for k in PAYLOAD_KEYS[ev_type]:
+            if k in payload and payload[k] is not None:
+                v = payload[k]
+                if v != "" or (ev_type == "update" and k in ("unit", "purpose", "content", "assignee")):
+                    ev[k] = v
+        if ev_type == "update" and "deliverables" in payload and payload["deliverables"] is not None:
+            if not isinstance(payload["deliverables"], list):
+                raise ValueError("deliverables 必须是列表")
+            ev["deliverables"] = [_parse_deliverable(d) for d in payload["deliverables"]]
+        if ev_type == "link" and ev.get("to") not in known:
+            raise ValueError(f"link target {ev.get('to')} does not exist")
+        if ev_type == "decision":
+            allowed_opts = existing_options(events, resolved) | {"none"}
+            if ev.get("chosen") not in allowed_opts:
+                raise ValueError(f"chosen must be an existing option id {sorted(allowed_opts)} (or 'none')")
+        repo = _repo_for(root)
+        check_gates(ev, load_wordlists(repo), raw, user_approved)
+        append_event(root, ev)
+        render_views(root)
+        inner_git_commit(root, f"{ev['type']} {resolved}")
+        _update_runlog_marker(repo, root)
+        return {"event": ev, "task": get_task_detail(root, resolved)}
+    finally:
+        lock.unlink(missing_ok=True)
+
 
 def inner_git_commit(root: Path, msg: str) -> None:
     """Commit to the inner backup repo if .whylog/.git exists (best effort)."""
@@ -316,6 +669,20 @@ a{color:var(--blue);text-decoration:none} a:hover{text-decoration:underline}
 .c-todo{background:#f1f5f9;color:#475569} .c-in_progress{background:#dbeafe;color:#1d4ed8}
 .c-pending_review{background:#fef3c7;color:#b45309} .c-blocked{background:#fee2e2;color:#dc2626}
 .c-done{background:#dcfce7;color:#15803d}
+.tier-pill{display:inline-block;padding:1px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.02em}
+.tier-adr{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
+.tier-rfc{background:#fffbeb;color:#b45309;border:1px solid #fde68a}
+.tier-spike{background:#f5f3ff;color:#6d28d9;border:1px solid #ddd6fe}
+.tier-archived{background:#f3f4f6;color:#6b7280;border:1px solid #d1d5db}
+.tchips{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.tch{border:1px solid var(--line);background:#fff;border-radius:999px;padding:2px 10px;
+font-size:12px;cursor:pointer;color:var(--muted);font-weight:500;transition:border-color .12s,background .12s}
+.tch:hover{border-color:var(--muted);color:var(--ink)}
+.tch.on[data-tf="adr"]{background:#047857;color:#fff;border-color:#047857}
+.tch.on[data-tf="rfc"]{background:#b45309;color:#fff;border-color:#b45309}
+.tch.on[data-tf="spike"]{background:#6d28d9;color:#fff;border-color:#6d28d9}
+.tch.on[data-tf="archived"]{background:#4b5563;color:#fff;border-color:#4b5563}
+.bar-sep{width:1px;height:18px;background:var(--line);flex:none}
 /* ---- filter bar ---- */
 .bar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
 background:#fff;border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin:12px 0 16px;
@@ -337,14 +704,31 @@ border:1px solid transparent;background:transparent;color:var(--muted);font-size
 .sdot{display:inline-block;width:9px;height:9px;border-radius:50%}
 /* ---- module Kanban board ---- */
 .kb-board{display:flex;gap:14px;align-items:flex-start;overflow-x:auto;padding-bottom:16px}
+.kb-board[hidden]{display:none}
 .kb-col{flex:0 0 316px;min-width:300px;background:#eff1f5;border-radius:12px;padding:10px 10px 12px}
-.kb-col.kb-ext{background:#fdf6ec}
+.kb-col[data-kind="status"]{flex:1 1 268px;min-width:260px}
 .kb-board.kb-hide-empty .kb-col.is-empty{display:none}
+.view-seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#f8fafc;flex:none}
+.vseg{border:none;background:transparent;color:var(--muted);padding:3px 10px;font-size:12px;cursor:pointer;font-weight:500}
+.vseg:hover{color:var(--ink)}
+.vseg.on{background:var(--ink);color:#fff;font-weight:600}
+.kc-pill.is-assignee{background:#f3e8ff;color:#6d28d9;font-weight:600}
+.kc-review{display:flex;gap:6px;margin-top:8px;padding-top:7px;border-top:1px dashed var(--line)}
+.kc-rev-btn{flex:1;border:1px solid var(--line);background:#fff;border-radius:6px;padding:3px 8px;
+font-size:11.5px;font-weight:600;cursor:pointer;color:var(--ink)}
+.kc-rev-btn.is-approve{background:#f0fdf4;border-color:#bbf7d0;color:#15803d}
+.kc-rev-btn.is-approve:hover{background:#dcfce7}
+.kc-rev-btn.is-reject{background:#fff7ed;border-color:#fed7aa;color:#b45309}
+.kc-rev-btn.is-reject:hover{background:#ffedd5}
+.kb-presets{display:flex;gap:6px;flex-wrap:wrap;margin:-4px 0 12px}
+.kb-preset{border:1px solid var(--line);background:#f8fafc;color:var(--muted);border-radius:999px;
+padding:2px 10px;font-size:12px;cursor:pointer}
+.kb-preset:hover{border-color:var(--blue);color:var(--blue)}
+.kb-preset.on{background:var(--ink);border-color:var(--ink);color:#fff}
 .kb-head{display:flex;align-items:center;gap:8px;padding:2px 4px 8px}
 .kb-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:7px;
 background:#e2e6ee;color:#1f2937;font-size:13px;font-weight:600;line-height:1.3}
 .kb-col.kb-misc .kb-badge{background:#e5e7eb;color:#4b5563}
-.kb-col.kb-ext .kb-badge{background:#fde68a;color:#92400e}
 .kb-cnt{color:var(--muted);font-size:12px;font-weight:500}
 .kb-q{font-size:12px;color:var(--muted);padding:0 4px 8px;line-height:1.4}
 .kb-list{display:flex;flex-direction:column;gap:10px}
@@ -364,7 +748,6 @@ background:#f3f4f6;color:#4b5563;max-width:190px;overflow:hidden;text-overflow:e
 .kc-sum{margin:8px 0 0;font-size:12.5px;line-height:1.55;color:#374151;
 display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;white-space:pre-line}
 .kc-sum.is-empty{color:#9ca3af;font-style:italic}
-.kc-sum .kc-dec-mark{color:var(--violet);font-weight:600}
 .kc-sum .kc-kind-mark{color:#0369a1;font-weight:600}
 .kc-delivs{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin-top:8px;font-size:11.5px}
 .kc-delivs.is-none{color:#9ca3af}
@@ -475,12 +858,6 @@ transition:background .12s,border-color .12s,color .12s}
 .kc-top{display:flex;align-items:flex-start;gap:6px;justify-content:space-between}
 .kc-acts{flex:none;display:flex;gap:1px;opacity:0;transition:opacity .12s;margin:-2px -4px 0 0}
 .kb-card:hover .kc-acts,.kb-card:focus-within .kc-acts{opacity:1}
-.kb-hidden-panel{margin-top:18px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 16px}
-.kb-hidden-panel h3{margin:0 0 10px;font-size:13px;color:var(--muted)}
-.kb-hidden-list{display:flex;flex-direction:column;gap:8px}
-.kb-hidden-row{display:flex;align-items:center;justify-content:space-between;gap:12px;
-padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px}
-.kb-hidden-meta{color:var(--muted);font-size:12px;margin-left:8px}
 .kb-btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:7px;
 padding:4px 11px;font-size:12.5px;cursor:pointer}
 .kb-btn:hover{border-color:#94a3b8}
@@ -515,16 +892,10 @@ STATUS_DOT = {
 
 
 def _task_content_html(task: dict) -> str:
-    """Explicit content if set; otherwise distill from the event stream."""
+    """Explicit content if set; otherwise distill from latest finding / obs / purpose."""
     content = (task.get("content") or "").strip()
     if content:
         return f'<p class="kc-sum" title="{esc(content)}">{esc(content)}</p>'
-    cur = current_decision(task)
-    if cur:
-        chosen = cur.get("chosen", "")
-        rat = cur.get("rationale") or cur.get("paper_line") or cur.get("system_line") or ""
-        prefix = f"◆ 选 {esc(chosen)}：" if chosen and chosen != "none" else "◆ 裁决："
-        return f'<p class="kc-sum" title="{esc(rat)}"><span class="kc-dec-mark">{prefix}</span>{esc(rat)}</p>'
     finds = [e for e in task["events"] if e["type"] == "finding"]
     if finds:
         f = finds[-1]
@@ -542,10 +913,6 @@ def _task_content_html(task: dict) -> str:
 
 
 def _module_label(task: dict, stages: list) -> str:
-    if task.get("scope") == "external":
-        return "项目外"
-    if task.get("scope") == "hidden":
-        return "已隐藏"
     u = task["unit"][len("docs/"):] if task["unit"].startswith("docs/") else task["unit"]
     head = u.split("/", 1)[0].strip()
     if stages:
@@ -586,16 +953,12 @@ def _card_event_li(e: dict, tasks: dict) -> str:
 
 
 def board_columns(tasks: dict, stages: list) -> list[dict]:
-    """Group visible tasks into Kanban columns:
-    [未分组 (if any)] + configured stages (in order, preserving empty stages) + [项目外 (if any)].
-    Tasks with scope='hidden' are excluded from all columns.
-    Without config stages, auto-derive columns from unit prefixes."""
-    visible = [t for t in tasks.values() if t.get("scope") != "hidden"]
-    ext_tasks = [t for t in visible if t.get("scope") == "external"]
+    """Group all tasks into Kanban columns:
+    [未分组 (if any)] + configured stages (in order, preserving empty stages).
+    Lifecycle visibility (adr/rfc/spike/archived) is controlled interactively by
+    the top tier filter pills (defaulting to adr + rfc)."""
     buckets: dict[str, list] = {}
-    for t in visible:
-        if t.get("scope") == "external":
-            continue
+    for t in tasks.values():
         unit = t["unit"]
         if unit.startswith("docs/"):
             unit = unit[len("docs/"):]
@@ -628,23 +991,28 @@ def board_columns(tasks: dict, stages: list) -> list[dict]:
             cols.append({"key": head, "label": head, "question": "",
                          "tasks": _order_cards(buckets[head]), "kind": "stage"})
 
-    if ext_tasks:
-        cols.append({"key": "", "label": "项目外", "question": "另一项目的主线，与本项目平行推进",
-                     "tasks": _order_cards(ext_tasks), "kind": "ext"})
     return cols
 
 
+STATUS_ORDER = ("todo", "in_progress", "pending_review", "blocked", "done")
+STATUS_SUB = {
+    "todo": "待 AI 或人认领",
+    "in_progress": "已认领，正在推进",
+    "pending_review": "AI 已提交，等你核对通过",
+    "blocked": "需要补充条件或裁决",
+    "done": "已验收或手动补录",
+}
+
+
 def kanban_board(tasks: dict, stages: list) -> str:
-    """Module-column Kanban board: each configured stage (plus 未分组 / 项目外) is
+    """Module-column Kanban board: each configured stage (plus 未分组) is
     a column of task cards with drag-and-drop reordering/moves and inline CRUD.
-    Each card surfaces the 5 required fields: title, status, module, content,
-    and deliverable links, plus an optional collapsible reasoning chain."""
+    Each card surfaces title, status, lifecycle tier (adr/rfc/spike/archived),
+    module, content, deliverable links, assignee badge, review bar, and reasoning chain."""
     cols = board_columns(tasks, stages)
 
     inbound: dict[str, int] = {}
     for t in tasks.values():
-        if t.get("scope") == "hidden":
-            continue
         for e in t["events"]:
             if e["type"] == "link" and e.get("to") in tasks and e["to"] != t["id"]:
                 inbound[e["to"]] = inbound.get(e["to"], 0) + 1
@@ -654,12 +1022,17 @@ def kanban_board(tasks: dict, stages: list) -> str:
         cards: list[str] = []
         for t in col["tasks"]:
             tid, st = t["id"], t["status"]
+            tier = t.get("tier") or DEFAULT_TIER
             sub = _sub_unit(t["unit"], col["key"])
             inb = inbound.get(tid, 0)
+            assignee = (t.get("assignee") or "").strip()
             pills = [
+                f'<span class="tier-pill tier-{tier}" title="生命周期">{esc(TIER_SHORT_ZH.get(tier, tier))}</span>',
                 f'<span class="chip c-{st}">{STATUS_ZH.get(st, st)}</span>',
                 f'<span class="kc-pill is-mod" title="所属模块">{esc(col["label"])}</span>',
             ]
+            if assignee:
+                pills.append(f'<span class="kc-pill is-assignee" title="认领者">@{esc(assignee)}</span>')
             if sub:
                 pills.append(f'<span class="kc-pill" title="{esc(t["unit"])}">{esc(sub)}</span>')
             if inb:
@@ -675,6 +1048,14 @@ def kanban_board(tasks: dict, stages: list) -> str:
                     '<button type="button" class="kc-deliv-add js-edit-task">+ 添加链接</button></div>'
                 )
 
+            review_html = ""
+            if st == "pending_review":
+                review_html = (
+                    '<div class="kc-review">'
+                    '<button type="button" class="kc-rev-btn is-approve js-approve-task">✓ 验收通过</button>'
+                    '<button type="button" class="kc-rev-btn is-reject js-reject-task">↩ 退回待办</button>'
+                    '</div>')
+
             d0, d1 = t["ts0"][5:10], t["ts1"][5:10]
             date_span = d0 if d0 == d1 else f"{d0} ~ {d1}"
             evs = [e for e in t["events"] if e["type"] not in ("task.new", "task.update")]
@@ -687,16 +1068,18 @@ def kanban_board(tasks: dict, stages: list) -> str:
             acts_html = (
                 '<span class="kc-acts">'
                 '<button type="button" class="kb-ibtn js-edit-task" title="编辑卡片">✎</button>'
-                '<button type="button" class="kb-ibtn is-danger js-hide-task" title="移出视图（隐藏）">⊘</button>'
+                '<button type="button" class="kb-ibtn is-danger js-archive-task" title="归档退役（tier → archived）">⊘</button>'
                 '</span>')
             pur = t["contract"].get("purpose") or ""
-            scope_val = t.get("scope") or "internal"
             delivs_json = json.dumps(t.get("deliverables") or [], ensure_ascii=False)
             cards.append(
-                f'<article class="kb-card st-{st}" id="{esc(tid)}" data-id="{esc(tid)}" '
-                f'data-st="{st}" data-has-deliv="{1 if delivs else 0}" '
+                f'<article class="kb-card st-{st} tier-{tier}" id="{esc(tid)}" data-id="{esc(tid)}" '
+                f'data-st="{st}" data-tier="{tier}" data-ts1="{esc(t["ts1"])}" '
+                f'data-assignee="{esc(assignee)}" '
+                f'data-col-kind="{col["kind"]}" data-col-key="{esc(col["key"])}" '
+                f'data-has-deliv="{1 if delivs else 0}" '
                 f'data-title="{esc(t["title"])}" data-unit="{esc(t["unit"])}" '
-                f'data-scope="{esc(scope_val)}" data-purpose="{esc(pur)}" '
+                f'data-purpose="{esc(pur)}" '
                 f'data-content="{esc(t.get("content") or "")}" '
                 f'data-deliverables="{esc(delivs_json)}" draggable="true">'
                 f'<div class="kc-top">'
@@ -704,6 +1087,7 @@ def kanban_board(tasks: dict, stages: list) -> str:
                 f'<div class="kc-pills">{"".join(pills)}</div>'
                 f'{_task_content_html(t)}'
                 f'{deliv_html}'
+                f'{review_html}'
                 f'<div class="kc-foot"><span class="kc-date" title="{esc(t["ts0"])} ~ {esc(t["ts1"])}">'
                 f'{esc(date_span)}</span><span title="任务 ID">{esc(tid)}</span></div>'
                 f'{chain_html}</article>')
@@ -734,45 +1118,56 @@ def kanban_board(tasks: dict, stages: list) -> str:
     return f'<div class="kb-board" id="kb-board">{"".join(col_htmls)}</div>'
 
 
-def bar_html(hidden_count: int = 0) -> str:
-    items = [("all", "全部"), ("open", "未完结"), ("has-deliv", "有交付物"), ("t-obs", "问题"),
+def status_board_html() -> str:
+    """Workflow-status Kanban shell; JS moves the existing .kb-card nodes between
+    #kb-board and #kb-status-board so card IDs remain unique in the DOM."""
+    cols = []
+    for st in STATUS_ORDER:
+        cols.append(
+            f'<section class="kb-col" data-kind="status" data-st="{st}" data-key="{st}" '
+            f'data-label="{esc(STATUS_ZH[st])}">'
+            f'<div class="kb-head"><span class="kb-badge">'
+            f'<i class="sdot" style="background:{STATUS_DOT[st]}"></i>{esc(STATUS_ZH[st])}</span>'
+            f'<span class="kb-cnt">0 项</span></div>'
+            f'<div class="kb-q">{esc(STATUS_SUB[st])}</div>'
+            f'<div class="kb-list"><div class="kb-empty">暂无任务</div></div>'
+            f'<button type="button" class="kb-add-card js-add-card">+ 添加</button></section>')
+    return f'<div class="kb-board" id="kb-status-board" hidden>{"".join(cols)}</div>'
+
+
+def bar_html(tier_counts: dict[str, int] | None = None) -> str:
+    tc = tier_counts or {k: 0 for k in TIERS}
+    tier_chips = "".join(
+        f'<button type="button" class="tch{" on" if k in ("adr", "rfc") else ""}" '
+        f'data-tf="{k}" title="点击开关 {TIER_ZH[k]} 卡片">{TIER_SHORT_ZH[k]} {tc.get(k, 0)}</button>'
+        for k in TIERS
+    )
+    items = [("all", "全部"), ("open", "未完结"), ("claimable", "待认领"), ("has-deliv", "有交付物"), ("t-obs", "问题"),
              ("k-survey", "调研"), ("k-cause", "原因"), ("k-trial", "实证"),
              ("t-option", "方案"), ("t-decision", "裁决"), ("t-link", "衔接")]
     chips = "".join(f'<button class="fch{" on" if k == "all" else ""}" data-f="{k}">{v}</button>'
                     for k, v in items)
-    hid_btn = (f'<button type="button" class="fch" id="toggle-hidden">已隐藏 {hidden_count}</button>'
-               if hidden_count else "")
-    return ('<div class="bar"><input id="q" type="search" placeholder="筛选：标题 / 结论 / 环节 / 子模块…">'
+    view_seg = ('<span class="view-seg" id="view-seg">'
+                '<button type="button" class="vseg on" data-v="module">按模块</button>'
+                '<button type="button" class="vseg" data-v="status">按状态</button>'
+                '</span>')
+    return (f'<div class="bar">{view_seg}'
+            '<input id="q" type="search" placeholder="筛选：标题 / 结论 / 环节 / 子模块…">'
+            f'<span class="tchips" id="tchips">{tier_chips}</span>'
+            '<span class="bar-sep"></span>'
             f'<span class="fchips" id="fchips">{chips}</span>'
             '<span class="bar-right">'
-            f'{hid_btn}'
             '<label class="bar-tog"><input type="checkbox" id="hide-empty"> 隐藏空列</label>'
             '<span class="meta" id="cnt"></span></span></div>')
 
 
-def _hidden_panel_html(hidden_tasks: list[dict]) -> str:
-    if not hidden_tasks:
-        return ""
-    rows = []
-    for t in sorted(hidden_tasks, key=lambda x: (x["ts1"], x["id"]), reverse=True):
-        rows.append(
-            f'<div class="kb-hidden-row">'
-            f'<div><a href="{esc(t["id"])}.html">{esc(t["title"])}</a>'
-            f'<span class="kb-hidden-meta">{esc(t["id"])} · {esc(t["unit"])}</span></div>'
-            f'<button type="button" class="kb-btn js-restore-task" data-id="{esc(t["id"])}">恢复显示</button>'
-            f'</div>')
-    return (f'<section class="kb-hidden-panel" id="kb-hidden" hidden>'
-            f'<h3>已从看板隐藏的任务（{len(hidden_tasks)}）— 仍保留在 chain.jsonl 中</h3>'
-            f'<div class="kb-hidden-list">{"".join(rows)}</div></section>')
-
-
 def _edit_dialogs_html(stages: list) -> str:
-    opts = ['<option value="internal|misc">未分组</option>']
+    opts = ['<option value="misc">未分组</option>']
     for r in stages:
         k, lbl = str(r[0]), str(r[1])
-        opts.append(f'<option value="internal|{esc(k)}">{esc(lbl)}</option>')
-    opts.append('<option value="external|external">项目外</option>')
-    st_opts = "".join(f'<option value="{s}">{STATUS_ZH[s]}</option>' for s in STATUSES)
+        opts.append(f'<option value="{esc(k)}">{esc(lbl)}</option>')
+    st_opts = "".join(f'<option value="{s}">{STATUS_ZH[s]}</option>' for s in STATUS_ORDER)
+    tier_opts = "".join(f'<option value="{k}">{TIER_ZH[k]}</option>' for k in ("spike", "rfc", "adr", "archived"))
     return (
         '<dialog class="kb-dlg" id="dlg-col"><form method="dialog" id="form-col">'
         '<h3 id="dlg-col-title">新增模块</h3>'
@@ -785,36 +1180,89 @@ def _edit_dialogs_html(stages: list) -> str:
         '<button type="submit" class="kb-btn is-primary">保存</button></div></form></dialog>'
         '<dialog class="kb-dlg" id="dlg-task"><form method="dialog" id="form-task">'
         '<h3 id="dlg-task-title">添加任务</h3>'
+        '<div class="kb-presets" id="task-presets">'
+        '<button type="button" class="kb-preset" data-st="todo">待完成任务</button>'
+        '<button type="button" class="kb-preset" data-st="in_progress">进行中</button>'
+        '<button type="button" class="kb-preset" data-st="done">补录已完成</button>'
+        '</div>'
         '<label class="kb-field">任务名称<input id="task-title" required maxlength="120" placeholder="简洁描述任务名称"></label>'
         f'<label class="kb-field">所属模块<select id="task-col">{"".join(opts)}</select></label>'
+        f'<label class="kb-field">生命周期（tier）<select id="task-tier">{tier_opts}</select></label>'
         f'<label class="kb-field">状态<select id="task-status">{st_opts}</select></label>'
+        '<label class="kb-field">认领者（可选）<input id="task-assignee" maxlength="40" placeholder="留空表示待认领，如 human / antigravity"></label>'
         '<label class="kb-field">内容<textarea id="task-content" placeholder="任务内容、关键进展或结论（留空时自动从推理链提炼）"></textarea></label>'
         '<div class="kb-field"><span>交付物链接（图表 HTML / PDF / PNG / Wiki 等）</span>'
         '<div class="kd-rows" id="task-delivs"></div>'
         '<button type="button" class="kb-btn" id="add-deliv-row" style="align-self:flex-start">+ 添加交付物</button></div>'
         '<label class="kb-field" id="task-note-wrap">追加批注（可选）<input id="task-note" placeholder="变更原因或补充说明"></label>'
         '<div class="kb-err" id="task-err"></div>'
-        '<div class="kb-dlg-foot"><button type="button" class="kb-btn is-danger" id="task-hide-btn" hidden>移出视图</button>'
+        '<div class="kb-dlg-foot"><button type="button" class="kb-btn is-danger" id="task-archive-btn" hidden>归档退役</button>'
         '<button type="button" class="kb-btn js-dlg-cancel">取消</button>'
         '<button type="submit" class="kb-btn is-primary">保存</button></div></form></dialog>')
 
 
-SCRIPT = """
+SCRIPT = r"""
 <script>
 const q=document.getElementById('q'),board=document.getElementById('kb-board'),
+      stBoard=document.getElementById('kb-status-board'),
       hideEmpty=document.getElementById('hide-empty');
-let mode='all',stFilter='';
+let mode='all',stFilter='',viewMode='module';
+const activeTiers=new Set(['adr','rfc']);
+function sortCardsDesc(list){
+ const cards=[...list.querySelectorAll('.kb-card')];
+ cards.sort((a,b)=>(b.dataset.ts1||'').localeCompare(a.dataset.ts1||'')||(b.dataset.id||'').localeCompare(a.dataset.id||''));
+ cards.forEach(c=>list.appendChild(c));}
+function syncEmptyPlaceholders(){
+ document.querySelectorAll('.kb-board .kb-col .kb-list').forEach(list=>{
+  const has=!!list.querySelector('.kb-card');
+  let emp=list.querySelector('.kb-empty');
+  if(!has&&!emp){emp=document.createElement('div');emp.className='kb-empty';emp.textContent='暂无任务';list.appendChild(emp);}
+  else if(has&&emp){emp.remove();}});}
+function findModuleCol(c){
+ const ck=c.dataset.colKind,key=c.dataset.colKey||'';
+ if(ck==='stage')return [...board.querySelectorAll('.kb-col[data-kind="stage"]')].find(x=>x.dataset.key===key)||board.querySelector('.kb-col[data-kind="misc"]');
+ return board.querySelector('.kb-col[data-kind="misc"]')||board.querySelector('.kb-col[data-kind="stage"]');}
+function setViewMode(v,persist=true){
+ if(!board||!stBoard)return;
+ viewMode=(v==='status')?'status':'module';
+ document.querySelectorAll('.vseg').forEach(b=>b.classList.toggle('on',b.dataset.v===viewMode));
+ const cards=[...document.querySelectorAll('.kb-card')];
+ if(viewMode==='status'){
+  cards.forEach(c=>{
+   const col=stBoard.querySelector(`.kb-col[data-st="${c.dataset.st}"] .kb-list`);
+   if(col)col.appendChild(c);});
+  stBoard.querySelectorAll('.kb-list').forEach(sortCardsDesc);
+  board.hidden=true;stBoard.hidden=false;
+  stBoard.classList.toggle('kb-hide-empty',!!(hideEmpty&&hideEmpty.checked));
+ }else{
+  cards.forEach(c=>{
+   const col=findModuleCol(c);
+   const list=col?.querySelector('.kb-list');
+   if(list)list.appendChild(c);});
+  board.querySelectorAll('.kb-list').forEach(sortCardsDesc);
+  stBoard.hidden=true;board.hidden=false;
+  board.classList.toggle('kb-hide-empty',!!(hideEmpty&&hideEmpty.checked));
+ }
+ syncEmptyPlaceholders();
+ if(persist){try{localStorage.setItem('whylog_view_mode',viewMode);}catch(_){}}
+ apply();}
+function activeBoard(){return (viewMode==='status'&&stBoard)?stBoard:board;}
 function cardHit(c){
+ const ct=c.dataset.tier||'spike';
+ if(activeTiers.size&&!activeTiers.has(ct))return false;
  const s=q.value.trim().toLowerCase();
  if(s&&!c.textContent.toLowerCase().includes(s))return false;
  if(stFilter&&c.dataset.st!==stFilter)return false;
  if(mode==='open')return c.dataset.st!=='done';
+ if(mode==='claimable')return c.dataset.st==='todo'&&!(c.dataset.assignee||'');
  if(mode==='has-deliv')return c.dataset.hasDeliv==='1';
  if(mode!=='all')return !!c.querySelector('.kc-evs .'+mode);
  return true;}
 function apply(){
+ const ab=activeBoard();
+ if(!ab)return;
  let vis=0,tot=0;
- document.querySelectorAll('.kb-col').forEach(col=>{
+ ab.querySelectorAll('.kb-col').forEach(col=>{
   const cards=col.querySelectorAll('.kb-card');
   let cv=0;
   cards.forEach(c=>{const ok=cardHit(c);c.classList.toggle('no-hit',!ok);if(ok)cv++;});
@@ -825,6 +1273,12 @@ function apply(){
  });
  document.getElementById('cnt').textContent=vis+' / '+tot+' 任务';}
 q.addEventListener('input',apply);
+document.querySelectorAll('.vseg').forEach(b=>b.addEventListener('click',()=>setViewMode(b.dataset.v)));
+document.querySelectorAll('.tch[data-tf]').forEach(b=>b.addEventListener('click',()=>{
+ const tf=b.dataset.tf;
+ if(activeTiers.has(tf)){activeTiers.delete(tf);b.classList.remove('on');}
+ else{activeTiers.add(tf);b.classList.add('on');}
+ apply();}));
 document.querySelectorAll('.fch[data-f]').forEach(b=>b.addEventListener('click',()=>{
  document.querySelectorAll('.fch[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');
  mode=b.dataset.f;apply();}));
@@ -834,8 +1288,11 @@ document.querySelectorAll('.s-count').forEach(b=>b.addEventListener('click',()=>
  document.querySelectorAll('.s-count').forEach(x=>x.classList.toggle('on',x.dataset.st===stFilter));
  apply();}));
 if(hideEmpty&&board)hideEmpty.addEventListener('change',()=>{
- board.classList.toggle('kb-hide-empty',hideEmpty.checked);});
-apply();
+ board.classList.toggle('kb-hide-empty',hideEmpty.checked);
+ if(stBoard)stBoard.classList.toggle('kb-hide-empty',hideEmpty.checked);});
+let savedView='module';
+try{savedView=localStorage.getItem('whylog_view_mode')||'module';}catch(_){}
+setViewMode(savedView,false);
 async function api(url,body){
  if(location.protocol==='file:')throw new Error('请通过 render_tasklog.py render --open（或 serve --open）打开看板以保存修改');
  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -844,9 +1301,6 @@ async function api(url,body){
  return d;}
 document.querySelectorAll('.js-dlg-cancel').forEach(b=>b.addEventListener('click',()=>{
  b.closest('dialog').close();}));
-const hidTog=document.getElementById('toggle-hidden'),hidPanel=document.getElementById('kb-hidden');
-if(hidTog&&hidPanel)hidTog.addEventListener('click',()=>{
- hidPanel.hidden=!hidPanel.hidden;hidTog.classList.toggle('on',!hidPanel.hidden);});
 const dlgCol=document.getElementById('dlg-col'),formCol=document.getElementById('form-col');
 let colMode='add',colKey='';
 document.querySelector('.js-add-col')?.addEventListener('click',()=>{
@@ -883,12 +1337,10 @@ document.querySelectorAll('.js-del-col').forEach(b=>b.addEventListener('click',a
  catch(err){alert(err.message);}}));
 const dlgTask=document.getElementById('dlg-task'),formTask=document.getElementById('form-task');
 let taskMode='add',taskId='';
-function setColSelect(scope,unit){
+function setColSelect(unit){
  const sel=document.getElementById('task-col');
- if(scope==='external'){sel.value='external|external';return;}
- const u=(unit||'').replace(/^docs\\//,'').split('/')[0];
- const target='internal|'+u;
- sel.value=[...sel.options].some(o=>o.value===target)?target:'internal|misc';}
+ const u=(unit||'').replace(/^docs\//,'').split('/')[0];
+ sel.value=[...sel.options].some(o=>o.value===u)?u:'misc';}
 const delivBox=document.getElementById('task-delivs');
 function addDelivRow(label='',url=''){
  const row=document.createElement('div');row.className='kd-row';
@@ -909,63 +1361,84 @@ function collectDelivs(){
   const url=r.querySelector('.kd-url').value.trim();
   if(url)out.push({label,url});});
  return out;}
+const presetWrap=document.getElementById('task-presets');
+function syncPresetActive(st){
+ presetWrap?.querySelectorAll('.kb-preset').forEach(b=>b.classList.toggle('on',b.dataset.st===st));}
+presetWrap?.querySelectorAll('.kb-preset').forEach(b=>b.addEventListener('click',()=>{
+ document.getElementById('task-status').value=b.dataset.st;
+ syncPresetActive(b.dataset.st);}));
+document.getElementById('task-status')?.addEventListener('change',e=>syncPresetActive(e.target.value));
 document.querySelectorAll('.js-add-card').forEach(b=>b.addEventListener('click',()=>{
  const col=b.closest('.kb-col');taskMode='add';taskId='';
  document.getElementById('dlg-task-title').textContent='添加任务';
  document.getElementById('task-title').value='';
- document.getElementById('task-status').value='in_progress';
+ const defSt=(col.dataset.kind==='status')?(col.dataset.st||'todo'):'todo';
+ document.getElementById('task-status').value=defSt;
+ document.getElementById('task-tier').value='spike';
+ if(presetWrap)presetWrap.hidden=false;
+ syncPresetActive(defSt);
+ document.getElementById('task-assignee').value='';
  document.getElementById('task-content').value='';
  resetDelivs([]);
  document.getElementById('task-note').value='';
  document.getElementById('task-note-wrap').hidden=true;
- document.getElementById('task-hide-btn').hidden=true;
+ document.getElementById('task-archive-btn').hidden=true;
  document.getElementById('task-err').textContent='';
- if(col.dataset.kind==='ext')setColSelect('external','external');
- else if(col.dataset.kind==='stage')setColSelect('internal',col.dataset.key);
- else setColSelect('internal','misc');
+ if(col.dataset.kind==='stage')setColSelect(col.dataset.key);
+ else setColSelect('misc');
  dlgTask.showModal();}));
 document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click',()=>{
  const c=b.closest('.kb-card');taskMode='update';taskId=c.dataset.id;
  document.getElementById('dlg-task-title').textContent='编辑卡片 · '+taskId;
  document.getElementById('task-title').value=c.dataset.title;
  document.getElementById('task-status').value=c.dataset.st;
+ document.getElementById('task-tier').value=c.dataset.tier||'spike';
+ if(presetWrap)presetWrap.hidden=true;
+ document.getElementById('task-assignee').value=c.dataset.assignee||'';
  document.getElementById('task-content').value=c.dataset.content||'';
  let list=[];try{list=JSON.parse(c.dataset.deliverables||'[]');}catch(_){}
  resetDelivs(list);
  document.getElementById('task-note').value='';
  document.getElementById('task-note-wrap').hidden=false;
- document.getElementById('task-hide-btn').hidden=false;
+ document.getElementById('task-archive-btn').hidden=false;
  document.getElementById('task-err').textContent='';
- setColSelect(c.dataset.scope,c.dataset.unit);
+ setColSelect(c.dataset.unit);
  dlgTask.showModal();}));
 formTask?.addEventListener('submit',async e=>{
  e.preventDefault();
  try{
-  const [scope,key]=document.getElementById('task-col').value.split('|');
+  const unit=document.getElementById('task-col').value;
   const title=document.getElementById('task-title').value.trim();
+  const tier=document.getElementById('task-tier').value;
   const status=document.getElementById('task-status').value;
+  const assignee=document.getElementById('task-assignee').value.trim();
   const content=document.getElementById('task-content').value.trim();
   const deliverables=collectDelivs();
   const note=document.getElementById('task-note').value.trim();
   if(taskMode==='add'){
-   await api('/api/tasks',{title,unit:key,scope,status,content,deliverables});
+   await api('/api/tasks',{title,unit,tier,status,assignee,content,deliverables});
   }else{
-   const body={title,unit:key,scope,status,content,deliverables};
+   const body={title,unit,tier,status,assignee,content,deliverables};
    if(note)body.note=note;
    await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',body);
   }
   location.reload();
  }catch(err){document.getElementById('task-err').textContent=err.message;}});
-document.getElementById('task-hide-btn')?.addEventListener('click',async()=>{
- if(!taskId)return;
- try{await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',{scope:'hidden'});location.reload();}
- catch(err){document.getElementById('task-err').textContent=err.message;}});
-document.querySelectorAll('.js-hide-task').forEach(b=>b.addEventListener('click',async()=>{
+document.querySelectorAll('.js-approve-task').forEach(b=>b.addEventListener('click',async()=>{
  const c=b.closest('.kb-card');
- try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/update',{scope:'hidden'});location.reload();}
+ try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/approve',{});location.reload();}
  catch(err){alert(err.message);}}));
-document.querySelectorAll('.js-restore-task').forEach(b=>b.addEventListener('click',async()=>{
- try{await api('/api/tasks/'+encodeURIComponent(b.dataset.id)+'/update',{scope:'internal'});location.reload();}
+document.querySelectorAll('.js-reject-task').forEach(b=>b.addEventListener('click',async()=>{
+ const c=b.closest('.kb-card');
+ try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/update',{status:'todo',assignee:''});location.reload();}
+ catch(err){alert(err.message);}}));
+document.getElementById('task-archive-btn')?.addEventListener('click',async()=>{
+ if(!taskId)return;
+ try{await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',{tier:'archived'});location.reload();}
+ catch(err){document.getElementById('task-err').textContent=err.message;}});
+document.querySelectorAll('.js-archive-task').forEach(b=>b.addEventListener('click',async()=>{
+ const c=b.closest('.kb-card');
+ try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/update',{tier:'archived'});location.reload();}
  catch(err){alert(err.message);}}));
 let dragCardId='',dragColKey='';
 function clearDropMarks(){
@@ -998,8 +1471,8 @@ document.querySelectorAll('.kb-col').forEach(col=>{
   clearDropMarks();
   if(dragCardId){
    const tid=dragCardId;dragCardId='';
-   const body=col.dataset.kind==='ext'?{scope:'external'}:
-              (col.dataset.kind==='stage'?{scope:'internal',unit:col.dataset.key}:{scope:'internal',unit:'misc'});
+   const body=col.dataset.kind==='status'?{status:col.dataset.st}:
+              (col.dataset.kind==='stage'?{unit:col.dataset.key}:{unit:'misc'});
    try{await api('/api/tasks/'+encodeURIComponent(tid)+'/update',body);location.reload();}
    catch(err){alert(err.message);}
    return;}
@@ -1034,6 +1507,7 @@ def _page(title: str, header: str, body: str, wrap_cls: str = "", footer: str = 
 
 def task_page(task: dict, tasks: dict, stages: list | None = None) -> str:
     tid, st = task["id"], task["status"]
+    tier = task.get("tier") or DEFAULT_TIER
     mod_label = _module_label(task, stages or [])
     parent_html = ""
     if task.get("parent"):
@@ -1042,11 +1516,16 @@ def task_page(task: dict, tasks: dict, stages: list | None = None) -> str:
                            f'<a href="{esc(task["parent"])}.html">{esc(task["parent"])}</a></span>')
         else:
             parent_html = f' <span class="meta">父任务 {esc(task["parent"])}</span>'
+    assignee = (task.get("assignee") or "").strip()
+    assignee_html = (f'<span class="kc-pill is-assignee" title="认领者">@{esc(assignee)}</span>'
+                     if assignee else "")
     header = (
         f'<h1>{esc(task["title"])}</h1>'
         f'<div class="kc-pills" style="margin-top:4px">'
+        f'<span class="tier-pill tier-{tier}" title="生命周期">{esc(TIER_ZH.get(tier, tier))}</span>'
         f'<span class="chip c-{st}">{STATUS_ZH.get(st, st)}</span>'
         f'<span class="kc-pill is-mod" title="所属模块">{esc(mod_label)}</span>'
+        f'{assignee_html}'
         f'<span class="meta">{esc(tid)} · {esc(task["unit"])}'
         f' · {esc(task["ts0"])} ~ {esc(task["ts1"])}{parent_html}</span></div>')
 
@@ -1252,8 +1731,8 @@ def load_wordlists(repo_root: Path) -> dict:
 
 def check_gates(ev: dict, wordlists: dict, raw: bool, user_approved: bool = False) -> None:
     """Entry gates on the single write chokepoint: reject trivial-change events
-    (bypass with --raw), reject unattested agent decisions (rulings belong to
-    the human -- the agent records decisions, it never makes them), warn on
+    (bypass with --raw), reject unattested agent decisions and agent promotions
+    to tier='adr' (rulings and delivery adoption belong to the human), warn on
     jargon (discipline: plain words first)."""
     text = " ".join(str(v) for k, v in ev.items()
                     if k in ("title", "purpose", "content", "text", "rationale", "note") and v)
@@ -1261,6 +1740,10 @@ def check_gates(ev: dict, wordlists: dict, raw: bool, user_approved: bool = Fals
         if ev["type"] == "decision" and ev.get("by") != "human" and not user_approved:
             raise SystemExit("[why] 裁决权在用户：agent 记 decision 须 --user-approved"
                              "（见证用户已在对话中明确拍板）；模型自拟结论请记 finding/note，勿定案")
+        if ev["type"] in ("task.new", "task.update", "status") and ev.get("tier") == "adr":
+            if ev.get("by") != "human" and not user_approved:
+                raise SystemExit("[why] 晋升权在用户：agent 设为 tier=adr（正式采纳）须 --user-approved"
+                                 "（见证用户已明确拍板）；新建探索任务请用默认 tier=spike 或提案 tier=rfc")
         trivial = wordlists.get("trivial", [])
         if trivial and not any(w in text for w in NUDGE_WORDS):
             hits = [w for w in trivial if w in text]
@@ -1279,6 +1762,8 @@ def event_preview(e: dict) -> str:
     if e["type"] == "status":
         st = _norm_status(e.get("state", ""))
         p = STATUS_ZH.get(st, st)
+        if e.get("tier"):
+            p = f"{TIER_SHORT_ZH.get(e['tier'], e['tier'])} · {p}"
         return f'{p}（{e["note"]}）' if e.get("note") else p
     if e["type"] == "option":
         return f'{e.get("option_id", "")} · {e.get("text", "")}'
@@ -1286,7 +1771,7 @@ def event_preview(e: dict) -> str:
         return f'→ {e.get("to", "")} · {e.get("why", "")}'
     if e["type"] == "task.update":
         parts = []
-        for k in ("title", "unit", "scope", "purpose", "content"):
+        for k in ("title", "unit", "tier", "assignee", "purpose", "content"):
             if k in e and e[k] is not None:
                 parts.append(f"{k}={e[k]}")
         if "deliverables" in e and e["deliverables"] is not None:
@@ -1381,23 +1866,24 @@ def task_node(t: dict, tasks: dict) -> str:
     return f"<li><details>{summary}{body}</details></li>"
 
 def index_page(tasks: dict, stages: list, goal: str = "") -> str:
-    """Single unified Kanban board: module columns with drag-and-drop, 5-field
-    task cards, inline CRUD, and a collapsed recovery panel for hidden tasks.
+    """Single unified Kanban board: module columns with drag-and-drop, lifecycle
+    tier pills + top filter bar (defaulting to adr + rfc), and inline CRUD.
     Cards T-*.html keep the per-task deep dive."""
-    visible = [t for t in tasks.values() if t.get("scope") != "hidden"]
-    hidden_tasks = [t for t in tasks.values() if t.get("scope") == "hidden"]
-    counts = {s: sum(1 for t in visible if t["status"] == s) for s in STATUSES}
+    all_tasks = list(tasks.values())
+    active_focus = [t for t in all_tasks if (t.get("tier") or DEFAULT_TIER) in ("adr", "rfc")]
+    counts = {s: sum(1 for t in active_focus if t["status"] == s) for s in STATUSES}
+    tier_counts = {k: sum(1 for t in all_tasks if (t.get("tier") or DEFAULT_TIER) == k) for k in TIERS}
     chips = "".join(
-        f'<button class="s-count" type="button" data-st="{s}" title="按状态筛选">'
+        f'<button class="s-count" type="button" data-st="{s}" title="按状态筛选（计数为 ADR+RFC）">'
         f'<i class="sdot" style="background:{STATUS_DOT[s]}"></i>{STATUS_ZH[s]} {counts[s]}</button>'
         for s in STATUSES)
     header = "<h1>进展看板</h1>"
     if goal:
         header += f'<div class="goal">{esc(goal)}</div>'
     header += f'<div class="s-counts">{chips}</div>'
-    body = (bar_html(hidden_count=len(hidden_tasks))
+    body = (bar_html(tier_counts=tier_counts)
             + kanban_board(tasks, stages)
-            + _hidden_panel_html(hidden_tasks)
+            + status_board_html()
             + _edit_dialogs_html(stages)
             + SCRIPT)
     return _page("index", header, body, wrap_cls="board-page")
@@ -1412,6 +1898,82 @@ def _repo_for(root: Path) -> Path:
     if root.resolve().is_relative_to(REPO_ROOT.resolve()):
         return REPO_ROOT
     return parent
+
+
+def delivery_status_file(repo: Path) -> Path:
+    return repo / "docs" / "DELIVERY_STATUS.md"
+
+
+def _fmt_md_delivs(delivs: list[dict[str, str]]) -> str:
+    if not delivs:
+        return "—"
+    parts = []
+    for d in delivs:
+        lbl = d["label"].replace("|", "\\|")
+        url = d["url"].replace("|", "\\|")
+        if url.startswith(("http://", "https://")):
+            parts.append(f"[{lbl}]({url})")
+        else:
+            parts.append(f"`{url}`")
+    return " · ".join(parts)
+
+
+def render_delivery_status_md(tasks: dict, stages: list) -> str:
+    """Render read-only Markdown delivery boundary projection from .whylog/chain.jsonl."""
+    by_tier: dict[str, list[dict]] = {k: [] for k in TIERS}
+    for t in tasks.values():
+        tr = t.get("tier") or DEFAULT_TIER
+        by_tier.setdefault(tr, []).append(t)
+    for grp in by_tier.values():
+        grp.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
+
+    lines: list[str] = [
+        "<!-- AUTO-GENERATED from .whylog/chain.jsonl by scripts/render_tasklog.py -- DO NOT HAND-EDIT -->",
+        "# 项目交付状态与边界总表（自动投影）",
+        "",
+        "> **单一写入源**：`.whylog/chain.jsonl`（由 `scripts/render_tasklog.py render` 自动生成，禁止手工修改）。",
+        "> **AI 助手与对外汇报阅读纪律**：",
+        "> - **`adr`（已定案 / 正式采纳）**：已锁定进入交付与上线主线，**可默认纳入业务汇报与模型/I/O 清单**；",
+        "> - **`rfc`（待评审提案）**：方案已设计、待业务或架构拍板，仅在“待决策项”中单列；",
+        "> - **`spike`（内部探索）**：技术摸底或未采纳原型，**严禁混入面向业务的正式交付清单**；",
+        "> - **`archived`（已退役）**：历史已退役方案或已被主干吸收的过程记录，仅作追溯。",
+        "",
+        f"**总览**：`adr` {len(by_tier['adr'])} 项 · `rfc` {len(by_tier['rfc'])} 项 · "
+        f"`spike` {len(by_tier['spike'])} 项 · `archived` {len(by_tier['archived'])} 项",
+        "",
+    ]
+
+    sections = [
+        ("adr", "## 1. 已定案 / 正式采纳（ADR · 正式交付面）", False),
+        ("rfc", "## 2. 待评审提案（RFC · 待拍板）", False),
+        ("spike", "## 3. 内部探索（Spike · 非业务交付面）", False),
+        ("archived", "## 4. 已退役与历史归档（Archived）", True),
+    ]
+    for key, heading, collapsible in sections:
+        grp = by_tier[key]
+        lines.append(heading)
+        lines.append("")
+        if not grp:
+            lines.append("_暂无任务_")
+            lines.append("")
+            continue
+        if collapsible:
+            lines.append(f"<details><summary>展开查看 {len(grp)} 项已退役 / 历史过程任务</summary>")
+            lines.append("")
+        lines.append("| 任务 ID | 模块 | 任务名称 | 执行状态 | 交付物 / 关联路径 |")
+        lines.append("|---|---|---|---|---|")
+        for t in grp:
+            mod = _module_label(t, stages).replace("|", "\\|")
+            title = t["title"].replace("|", "\\|")
+            st = STATUS_ZH.get(t["status"], t["status"])
+            delivs = _fmt_md_delivs(_effective_deliverables(t))
+            lines.append(f"| `{t['id']}` | {mod} | {title} | {st} | {delivs} |")
+        if collapsible:
+            lines.append("")
+            lines.append("</details>")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def render_views(root: Path) -> list[Path]:
@@ -1429,6 +1991,10 @@ def render_views(root: Path) -> list[Path]:
     fp = view / "index.html"
     fp.write_text(index_page(tasks, stages, load_goal(repo)), encoding="utf-8")
     written.append(fp)
+    if (repo / "docs").is_dir():
+        dfp = delivery_status_file(repo)
+        dfp.write_text(render_delivery_status_md(tasks, stages), encoding="utf-8")
+        written.append(dfp)
     return written
 
 # ---------------------------------------------------------------- CLI
@@ -1455,8 +2021,11 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     s.add_argument("--state", choices=STATUSES, help="initial status (default: in_progress)")
     s.add_argument("--deliverable", action="append", dest="deliverables",
                    help="交付物链接，格式：名称|路径或URL 或直接填路径/URL，可重复")
-    s.add_argument("--scope", choices=("internal", "external", "hidden"), dest="scope",
-                   help="internal=本项目（默认） external=另一项目的线 hidden=非业务开发/目录整理，不进看板视图")
+    s.add_argument("--tier", choices=TIERS, default=None, dest="tier",
+                   help="生命周期：spike(默认·探索) | rfc(待评审) | adr(正式采纳·agent须--user-approved) | archived(已退役)")
+    s.add_argument("--user-approved", action="store_true", dest="user_approved",
+                   help="attest explicit user approval when creating directly as tier=adr")
+    s.add_argument("--assignee", help="optional assignee (e.g. human / antigravity)")
     with_by(s)
 
     s = at.add_parser("update")
@@ -1465,12 +2034,15 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     s.add_argument("--unit")
     s.add_argument("--purpose")
     s.add_argument("--content")
+    s.add_argument("--assignee")
     s.add_argument("--deliverable", action="append", dest="deliverables",
                    help="交付物链接，格式：名称|路径或URL 或直接填路径/URL，可重复（替换原列表）")
     s.add_argument("--clear-deliverables", action="store_true", dest="clear_deliverables",
                    help="清空交付物列表")
-    s.add_argument("--scope", choices=("internal", "external", "hidden"), dest="scope",
-                   help="internal=本项目 external=项目外 hidden=隐藏（不进看板视图）")
+    s.add_argument("--tier", choices=TIERS, dest="tier",
+                   help="生命周期：spike | rfc | adr(agent须--user-approved) | archived")
+    s.add_argument("--user-approved", action="store_true", dest="user_approved",
+                   help="attest explicit user approval when promoting to tier=adr")
     with_by(s)
 
     for name in ("obs", "finding"):
@@ -1520,8 +2092,11 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     s.add_argument("--state", required=True, choices=STATUSES)
     s.add_argument("--note")
     s.add_argument("--method-doc", help="doc anchor, e.g. docs/2-resilience/x.md#sec")
-    s.add_argument("--scope", choices=("internal", "external", "hidden"), dest="scope",
-                   help="re-affirm scope: external=项目外列 hidden=非业务开发，不进看板视图")
+    s.add_argument("--tier", choices=TIERS, dest="tier",
+                   help="update lifecycle tier: spike | rfc | adr(agent须--user-approved) | archived")
+    s.add_argument("--user-approved", action="store_true", dest="user_approved",
+                   help="attest explicit user approval when setting tier=adr")
+    s.add_argument("--assignee", help="update assignee (empty string clears)")
     with_by(s)
 
     s = at.add_parser("note")
@@ -1530,14 +2105,14 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     with_by(s)
 
 PAYLOAD_KEYS = {
-    "update": ("title", "unit", "scope", "purpose", "content"),
+    "update": ("title", "unit", "tier", "assignee", "purpose", "content"),
     "obs": ("text", "evidence"),
     "finding": ("text", "evidence", "kind"),
     "option": ("option_id", "text", "effect", "cost", "ref"),
     "decision": ("chosen", "rationale", "paper_line", "system_line", "supersedes"),
     "impact": ("text",),
     "link": ("to", "why"),
-    "status": ("state", "note", "method_doc", "scope"),
+    "status": ("state", "note", "method_doc", "tier", "assignee"),
     "note": ("text",),
 }
 
@@ -1555,8 +2130,9 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
     if args.etype == "task":
         task_id = next_task_id(root, ts)
         ev = {"ts": ts, "by": args.by, "task": task_id, "type": "task.new",
-              "title": args.title, "unit": args.unit}
-        for k in ("parent", "purpose", "input", "action", "output", "scope", "content"):
+              "title": args.title, "unit": args.unit,
+              "tier": getattr(args, "tier", None) or DEFAULT_TIER}
+        for k in ("parent", "purpose", "input", "action", "output", "content", "assignee"):
             v = getattr(args, k, None)
             if v:
                 ev[k] = v
@@ -1571,7 +2147,8 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
         ev = {"ts": ts, "by": args.by, "task": task_id, "type": ev_type}
         for k in PAYLOAD_KEYS[args.etype]:
             v = getattr(args, k, None)
-            if v is not None and (v != "" or args.etype == "update" and k in ("unit", "purpose", "content")):
+            if v is not None and (v != "" or (args.etype == "update" and k in ("unit", "purpose", "content", "assignee"))
+                                  or (args.etype == "status" and k == "assignee")):
                 ev[k] = v
         if args.etype == "update":
             if getattr(args, "clear_deliverables", False):
@@ -1585,7 +2162,8 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
             if ev["chosen"] not in allowed:
                 raise SystemExit(f"[why] --chosen must be an existing option id "
                                  f"{sorted(allowed)} (or 'none')")
-    check_gates(ev, load_wordlists(REPO_ROOT), getattr(args, "raw", False),
+    repo = _repo_for(root)
+    check_gates(ev, load_wordlists(repo), getattr(args, "raw", False),
                 getattr(args, "user_approved", False))
     append_event(root, ev)
     if args.etype == "task" and getattr(args, "state", None) and args.state != "in_progress":
@@ -1593,7 +2171,7 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
                             "type": "status", "state": args.state})
     render_views(root)
     inner_git_commit(root, f"{ev['type']} {task_id}")
-    _update_runlog_marker(REPO_ROOT, root)
+    _update_runlog_marker(repo, root)
     title = ev.get("title") or next((e.get("title", "") for e in events
                                      if e["type"] == "task.new" and e["task"] == task_id), "")
     print(f"[why] + {ev['ts']} {ev['type']} -> {task_id} · {title} (views regenerated)")
@@ -1674,7 +2252,9 @@ def create_server(root: Path, host: str = "127.0.0.1", port: int = 8765) -> Thre
             return data
 
         def do_GET(self) -> None:
-            path = unquote(urlparse(self.path).path)
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            qs = parse_qs(parsed.query)
             repo = _repo_for(root)
             if path.startswith("/files/"):
                 rel = path[len("/files/"):]
@@ -1689,6 +2269,35 @@ def create_server(root: Path, host: str = "127.0.0.1", port: int = 8765) -> Thre
                 if ctype.startswith("text/") or ctype == "application/json":
                     ctype += "; charset=utf-8"
                 self._send_bytes(200, target.read_bytes(), ctype)
+                return
+            if path == "/api/tasks":
+                try:
+                    def _qflag(name: str, default: bool = False) -> bool:
+                        v = (qs.get(name) or [""])[0].strip().lower()
+                        if not v:
+                            return default
+                        return v in ("1", "true", "yes", "on")
+                    items = list_tasks(
+                        root,
+                        status=(qs.get("status") or [None])[0],
+                        tier=(qs.get("tier") or [None])[0],
+                        unit=(qs.get("unit") or [None])[0],
+                        assignee=(qs.get("assignee") or [None])[0],
+                        unassigned_only=_qflag("unassigned", False),
+                        include_archived=_qflag("include_archived", False),
+                        include_done=_qflag("include_done", True),
+                    )
+                    self._send_json(200, {"ok": True, "tasks": items})
+                except ValueError as e:
+                    self._send_json(400, {"error": str(e)})
+                return
+            m_get = re.fullmatch(r"/api/tasks/([^/]+)", path)
+            if m_get:
+                try:
+                    detail = get_task_detail(root, m_get.group(1))
+                    self._send_json(200, {"ok": True, "task": detail})
+                except ValueError as e:
+                    self._send_json(404, {"error": str(e)})
                 return
             tasks = build_tasks(load_events(root))
             stages = load_stages(repo)
@@ -1722,6 +2331,47 @@ def create_server(root: Path, host: str = "127.0.0.1", port: int = 8765) -> Thre
                     _api_update_task(root, m.group(1), body)
                     self._send_json(200, {"ok": True})
                     return
+                m = re.fullmatch(r"/api/tasks/([^/]+)/claim", path)
+                if m:
+                    task = claim_task(
+                        root, m.group(1),
+                        by=str(body.get("by") or "antigravity"),
+                        note=str(body.get("note") or ""),
+                        force=bool(body.get("force", False)),
+                    )
+                    self._send_json(200, {"ok": True, "task": task})
+                    return
+                m = re.fullmatch(r"/api/tasks/([^/]+)/unclaim", path)
+                if m:
+                    task = unclaim_task(
+                        root, m.group(1),
+                        by=str(body.get("by") or "antigravity"),
+                        state=str(body.get("state") or "todo"),
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json(200, {"ok": True, "task": task})
+                    return
+                m = re.fullmatch(r"/api/tasks/([^/]+)/submit", path)
+                if m:
+                    task = submit_task(
+                        root, m.group(1),
+                        by=str(body.get("by") or "antigravity"),
+                        content=str(body.get("content") or ""),
+                        deliverables=body.get("deliverables"),
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json(200, {"ok": True, "task": task})
+                    return
+                m = re.fullmatch(r"/api/tasks/([^/]+)/approve", path)
+                if m:
+                    task = approve_task(
+                        root, m.group(1),
+                        by="human",
+                        note=str(body.get("note") or ""),
+                        user_approved=True,
+                    )
+                    self._send_json(200, {"ok": True, "task": task})
+                    return
                 self._send_json(404, {"error": "unknown endpoint"})
             except (ValueError, json.JSONDecodeError) as e:
                 self._send_json(400, {"error": str(e)})
@@ -1739,12 +2389,15 @@ def _api_create_task(root: Path, body: dict) -> str:
     if not title:
         raise ValueError("标题不能为空")
     unit = str(body.get("unit") if body.get("unit") is not None else "misc").strip() or "misc"
-    scope = str(body.get("scope") or "internal").strip()
-    if scope not in ("internal", "external", "hidden"):
-        raise ValueError(f"非法 scope：{scope}")
-    status = _norm_status(str(body.get("status") or "in_progress").strip())
+    tier = _norm_tier(body.get("tier"), default=DEFAULT_TIER)
+    status = _norm_status(str(body.get("status") or "todo").strip())
     if status not in STATUSES:
         raise ValueError(f"非法状态：{status}")
+    by = str(body.get("by") or "human").strip() or "human"
+    user_approved = bool(body.get("user_approved", False))
+    if tier == "adr" and by != "human" and not user_approved:
+        raise ValueError("晋升权在用户：agent 直接创建 tier=adr 须 user_approved=True；请默认用 tier=spike 或 tier=rfc")
+    assignee = str(body.get("assignee") or "").strip()
     purpose = str(body.get("purpose") or "").strip()
     content = str(body.get("content") or "").strip()
     delivs = [_parse_deliverable(d) for d in (body.get("deliverables") or [])]
@@ -1752,10 +2405,11 @@ def _api_create_task(root: Path, body: dict) -> str:
     try:
         ts = now_ts()
         task_id = next_task_id(root, ts)
-        ev = {"ts": ts, "by": "human", "task": task_id, "type": "task.new",
-              "title": title, "unit": unit}
-        if scope != "internal":
-            ev["scope"] = scope
+        ev = {"ts": ts, "by": by,
+              "task": task_id, "type": "task.new",
+              "title": title, "unit": unit, "tier": tier}
+        if assignee:
+            ev["assignee"] = assignee
         if purpose:
             ev["purpose"] = purpose
         if content:
@@ -1764,7 +2418,7 @@ def _api_create_task(root: Path, body: dict) -> str:
             ev["deliverables"] = delivs
         append_event(root, ev)
         if status != "in_progress":
-            append_event(root, {"ts": ts, "by": "human", "task": task_id,
+            append_event(root, {"ts": ts, "by": ev["by"], "task": task_id,
                                 "type": "status", "state": status})
         render_views(root)
         inner_git_commit(root, f"task.new {task_id}")
@@ -1792,12 +2446,14 @@ def _api_update_task(root: Path, task_id: str, body: dict) -> None:
             u = str(body["unit"]).strip()
             if u != task["unit"]:
                 upd["unit"] = u
-        if "scope" in body and body["scope"] is not None:
-            sc = str(body["scope"]).strip()
-            if sc not in ("internal", "external", "hidden"):
-                raise ValueError(f"非法 scope：{sc}")
-            if sc != (task.get("scope") or "internal"):
-                upd["scope"] = sc
+        if "tier" in body and body["tier"] is not None:
+            tr = _norm_tier(body["tier"])
+            if tr != (task.get("tier") or DEFAULT_TIER):
+                upd["tier"] = tr
+        if "assignee" in body and body["assignee"] is not None:
+            a = str(body["assignee"]).strip()
+            if a != (task.get("assignee") or ""):
+                upd["assignee"] = a
         if "purpose" in body and body["purpose"] is not None:
             p = str(body["purpose"]).strip()
             if p != (task["contract"].get("purpose") or ""):
@@ -1947,21 +2603,31 @@ def transcript_signals(transcript_path: str) -> str:
     texts: list[str] = []
     for line in chunk.splitlines():
         line = line.strip()
-        if not ('"type":"user"' in line or '"type": "user"' in line
-                or '"type":"assistant"' in line or '"type": "assistant"' in line):
+        if not any(k in line for k in ('"type":"user"', '"type": "user"',
+                                       '"type":"assistant"', '"type": "assistant"',
+                                       '"role":"user"', '"role": "user"',
+                                       '"role":"assistant"', '"role": "assistant"',
+                                       '"role":"model"', '"role": "model"')):
             continue
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if entry.get("type") not in ("user", "assistant"):
+        etype = entry.get("type")
+        erole = entry.get("role")
+        if etype == "system":
+            continue
+        if etype not in ("user", "assistant") and erole not in ("user", "assistant", "model"):
             continue
         content = (entry.get("message") or {}).get("content")
+        if content is None:
+            content = entry.get("content")
         if isinstance(content, str):
             texts.append(content)
         elif isinstance(content, list):
             texts.append(" ".join(p.get("text", "") for p in content
-                                  if isinstance(p, dict) and p.get("type") == "text"))
+                                  if isinstance(p, dict) and p.get("type") in ("text", None)
+                                  and isinstance(p.get("text"), str)))
     return "\n".join(texts)
 
 def newest_transcript(repo_root: Path) -> str:
@@ -1989,28 +2655,109 @@ def run_nudge(root: Path) -> None:
     age = time.time() - cf.stat().st_mtime if cf.exists() else None
     if age is not None and age < NUDGE_FRESH_S:
         return  # fresh ledger means the signals are already logged -- skip the transcript read
-    tp = str(hook.get("transcript_path") or "") or newest_transcript(REPO_ROOT)
+    tp = str(hook.get("transcript_path") or "") or newest_transcript(_repo_for(root))
     reason = should_nudge(transcript_signals(tp), age)
     if reason:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("1", encoding="utf-8")
         print(json.dumps({"decision": "block", "reason": f"[why] {reason}"}, ensure_ascii=False))
 
-def run_brief(root: Path) -> None:
-    """Open tasks (not done, not hidden) + RUNLOG drift, for session-start injection; silent when none."""
+def _brief_summary_text(root: Path, repo: Path) -> str:
     lines: list[str] = []
     if chain_file(root).exists():
         tasks = build_tasks(load_events(root))
-        open_tasks = [t for t in tasks.values() if t.get("scope") != "hidden" and t["status"] != "done"]
+        active = [t for t in tasks.values() if (t.get("tier") or DEFAULT_TIER) != "archived"]
+        adr_cnt = sum(1 for t in active if t.get("tier") == "adr")
+        rfc_cnt = sum(1 for t in active if t.get("tier") == "rfc")
+        spike_cnt = sum(1 for t in active if t.get("tier") == "spike")
+        focus = [t for t in active if (t.get("tier") or DEFAULT_TIER) in ("adr", "rfc")]
+        open_tasks = [t for t in focus if t["status"] != "done"] or [t for t in active if t["status"] != "done"]
+        todos = [t for t in open_tasks if t["status"] == "todo"]
         if open_tasks:
-            lines.append("[why] 未结任务（决策发生即记账 add … --task @last；落账凭 [why] 回执即完成，"
-                         "勿在回复里另写落账总结；视图 .whylog/view/index.html）")
-            for t in sorted(open_tasks, key=lambda x: x["ts1"], reverse=True)[:5]:
-                lines.append(f"- {t['title']}（{t['id']}）[{STATUS_ZH[t['status']]}] "
+            todo_hint = f"待认领 {len(todos)} 项，" if todos else ""
+            lines.append(f"[why] 未结任务（{todo_hint}共 {len(open_tasks)} 项未完成；"
+                         f"生命周期分布：adr {adr_cnt} / rfc {rfc_cnt} / spike {spike_cnt}；"
+                         "正式交付边界见 docs/DELIVERY_STATUS.md——仅 adr 可纳入对外业务汇报，spike 严禁混入）")
+            if todos:
+                shown = sorted(todos, key=lambda x: x["ts1"], reverse=True)[:3]
+                shown += [t for t in sorted(open_tasks, key=lambda x: x["ts1"], reverse=True)
+                          if t["status"] != "todo"][:max(0, 5 - len(shown))]
+            else:
+                shown = sorted(open_tasks, key=lambda x: x["ts1"], reverse=True)[:5]
+            for t in shown:
+                asg = f" @{t['assignee']}" if t.get("assignee") else ""
+                tr = t.get("tier") or DEFAULT_TIER
+                lines.append(f"- [{tr} · {STATUS_ZH[t['status']]}{asg}] {t['title']}（{t['id']}）"
                              f"单位 {t['unit']} 最后活动 {t['ts1']}")
-    lines += _runlog_drift(REPO_ROOT, root)
-    if lines:
-        print("\n".join(lines))
+    lines += _runlog_drift(repo, root)
+    return "\n".join(lines)
+
+def run_brief(root: Path) -> None:
+    """Open tasks (non-archived, prioritizing adr/rfc) + RUNLOG drift, for session-start injection."""
+    text = _brief_summary_text(root, _repo_for(root))
+    if text:
+        print(text)
+
+def _resolve_hook_root(default_root: Path, hook: dict) -> Path:
+    candidates: list[Path] = []
+    if hook.get("cwd"):
+        candidates.append(Path(str(hook["cwd"])))
+    for wp in hook.get("workspacePaths") or []:
+        if wp:
+            candidates.append(Path(str(wp)))
+    for base in candidates:
+        cand = base.resolve() / ".whylog"
+        if cand.exists():
+            return cand
+    return default_root
+
+def run_antigravity_hook(default_root: Path, event: str) -> None:
+    """Antigravity lifecycle hook adapter emitting strict protojson on stdout."""
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        hook = json.loads(raw) if raw.strip() else {}
+        if not isinstance(hook, dict):
+            hook = {}
+    except json.JSONDecodeError:
+        hook = {}
+    root = _resolve_hook_root(default_root, hook)
+    if event == "session-start":
+        text = _brief_summary_text(root, _repo_for(root))
+        if not text:
+            print("{}")
+            return
+        print(json.dumps({
+            "injectSteps": [{"systemMessage": {"systemMessage": text}}]
+        }, ensure_ascii=False))
+        return
+    if event == "stop":
+        if hook.get("continuationActive"):
+            print("{}")
+            return
+        reason_code = str(hook.get("terminationReason") or "")
+        if reason_code not in ("", "NO_TOOL_CALL"):
+            print("{}")
+            return
+        cid = "".join(c for c in str(hook.get("conversationId", "")) if c.isalnum() or c == "-")[:64] or "nosession"
+        marker = root / "tmp" / f"nudged-agy-{cid}"
+        if marker.exists():
+            print("{}")
+            return
+        cf = chain_file(root)
+        age = time.time() - cf.stat().st_mtime if cf.exists() else None
+        if age is not None and age < NUDGE_FRESH_S:
+            print("{}")
+            return
+        tp = str(hook.get("transcriptPath") or "")
+        reason = should_nudge(transcript_signals(tp), age) if tp else None
+        if reason:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("1", encoding="utf-8")
+            print(json.dumps({"decision": "continue", "reason": f"[why] {reason}"}, ensure_ascii=False))
+            return
+        print("{}")
+        return
+    raise SystemExit(f"[why] unknown antigravity hook event: {event!r}")
 
 
 # ---------------------------------------------------------------- doctor
@@ -2076,21 +2823,33 @@ def run_doctor(root: Path, repo_root: Path) -> None:
     else:
         warn("configs/tasklog/config.json absent -- zero-config mode (autoderived stages, no gates)")
 
-    wired = {"SessionStart": "brief", "Stop": "nudge"}
+    wired_clients: list[str] = []
+    claude_wired = {"SessionStart": "brief", "Stop": "nudge"}
     sp = repo_root / ".claude" / "settings.json"
-    missing = list(wired)
     if sp.exists():
         try:
             hooks = json.loads(sp.read_text(encoding="utf-8")).get("hooks", {})
-            missing = [ev for ev, needle in wired.items()
-                       if not any(needle in h.get("command", "")
-                                  for grp in hooks.get(ev, []) for h in grp.get("hooks", []))]
+            c_missing = [ev for ev, needle in claude_wired.items()
+                         if not any(needle in h.get("command", "")
+                                    for grp in hooks.get(ev, []) for h in grp.get("hooks", []))]
+            if not c_missing:
+                wired_clients.append("Claude Code (SessionStart brief + Stop nudge)")
         except json.JSONDecodeError:
             warn(".claude/settings.json invalid JSON -- hooks state unknown")
-    if missing:
-        warn(f"hooks not wired: {', '.join(missing)} (brief/nudge automation off -- see README)")
+    for agy_hp in (repo_root / ".agents" / "hooks.json",
+                   repo_root / ".agents" / "plugins" / "chain-of-why" / "hooks.json"):
+        if agy_hp.exists():
+            try:
+                agy_data = json.loads(agy_hp.read_text(encoding="utf-8"))
+                raw_txt = json.dumps(agy_data, ensure_ascii=False)
+                if "render_tasklog.py" in raw_txt and "session-start" in raw_txt:
+                    wired_clients.append(f"Antigravity ({agy_hp.relative_to(repo_root)})")
+            except json.JSONDecodeError:
+                warn(f"{agy_hp.relative_to(repo_root)} invalid JSON -- hooks state unknown")
+    if wired_clients:
+        ok(f"hooks wired: {'; '.join(wired_clients)}")
     else:
-        ok("hooks wired: SessionStart brief + Stop nudge")
+        warn("hooks not wired: SessionStart, Stop (brief/nudge automation off -- see README)")
 
     if load_goal(repo_root):
         ok("goal: AGENTS.md 项目概况 first paragraph found")
@@ -2119,9 +2878,174 @@ def run_doctor(root: Path, repo_root: Path) -> None:
     else:
         warn("no inner git repo in store -- optional local backup off")
 
+    # Delivery projection & tier-vs-path consistency checks
+    if (repo_root / "docs").is_dir():
+        dfp = delivery_status_file(repo_root)
+        if not dfp.exists():
+            warn(f"{dfp.relative_to(repo_root)} missing -- run `render` to generate delivery projection")
+        elif cf.exists() and dfp.stat().st_mtime < cf.stat().st_mtime:
+            warn(f"{dfp.relative_to(repo_root)} older than chain.jsonl -- run `render`")
+        else:
+            ok(f"delivery projection: {dfp.relative_to(repo_root)} up to date")
+
+    if cf.exists():
+        try:
+            tasks = build_tasks(load_events(root))
+        except SystemExit:
+            tasks = {}
+        mismatches: list[str] = []
+        for tid, t in tasks.items():
+            tr = t.get("tier") or DEFAULT_TIER
+            for d in _effective_deliverables(t):
+                url = str(d.get("url") or "")
+                if url.startswith(("http://", "https://")):
+                    continue
+                norm = "/" + url.lstrip("./").replace("\\", "/")
+                if tr == "adr" and any(seg in norm for seg in ("/spikes/", "/rfc/", "/archive/")):
+                    mismatches.append(f"{tid} (tier=adr) links non-delivery path {url}")
+                elif tr in ("spike", "rfc") and "/archive/" in norm:
+                    mismatches.append(f"{tid} (tier={tr}) links archived path {url}")
+        if mismatches:
+            for msg in mismatches[:8]:
+                warn(f"tier/path mismatch: {msg}")
+        else:
+            ok("tier/path consistency: no adr->spikes/rfc/archive mismatches")
+
     print(f"[why] doctor: {'FAIL' if fails else 'PASS'}" + (f" ({fails} failing)" if fails else ""))
     if fails:
         raise SystemExit(1)
+
+
+def _print_task_brief(t: dict) -> None:
+    asg = f" @{t['assignee']}" if t.get("assignee") else ""
+    tr = t.get("tier") or DEFAULT_TIER
+    print(f"- [{tr} · {STATUS_ZH.get(t['status'], t['status'])}{asg}] {t['title']} ({t['id']}) · {t['module']} · {t['ts1']}")
+
+
+def _run_ls(root: Path, args: argparse.Namespace) -> None:
+    try:
+        items = list_tasks(
+            root,
+            status=args.status,
+            tier=args.tier,
+            unit=args.unit,
+            assignee=args.assignee,
+            unassigned_only=args.unassigned,
+            include_archived=args.include_archived,
+            include_done=args.all or bool(args.status),
+        )
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    if args.json:
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return
+    if not items:
+        print("[why] no matching tasks")
+        return
+    for t in items:
+        _print_task_brief(t)
+
+
+def _run_delivery(root: Path, args: argparse.Namespace) -> None:
+    try:
+        items = list_tasks(
+            root,
+            tier=args.tier or "adr,rfc,spike",
+            include_archived=bool(args.tier and "archived" in args.tier),
+            include_done=True,
+        )
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    grouped: dict[str, list[dict]] = {k: [] for k in TIERS}
+    for it in items:
+        grouped.setdefault(it["tier"], []).append(it)
+    if args.json:
+        print(json.dumps({"counts": {k: len(v) for k, v in grouped.items()}, "by_tier": grouped},
+                         ensure_ascii=False, indent=2))
+        return
+    for tr in TIERS:
+        if args.tier and tr not in [x.strip().lower() for x in args.tier.split(",")]:
+            continue
+        if not args.tier and tr == "archived":
+            continue
+        grp = grouped[tr]
+        print(f"=== {TIER_ZH[tr]} ({len(grp)}) ===")
+        if not grp:
+            print("  (none)")
+            continue
+        for t in grp:
+            delivs = ", ".join(d["url"] for d in t["deliverables"]) if t["deliverables"] else "—"
+            print(f"  - [{t['status_zh']}] {t['title']} ({t['id']}) · {t['module']} | 交付物: {delivs}")
+
+
+def _run_show(root: Path, args: argparse.Namespace) -> None:
+    try:
+        detail = get_task_detail(root, args.task)
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    if args.json:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return
+    _print_task_brief(detail)
+    if detail["effective_content"]:
+        print(f"  内容：{detail['effective_content']}")
+    if detail["deliverables"]:
+        print("  交付物：" + "、".join(f"{d['label']} ({d['url']})" for d in detail["deliverables"]))
+
+
+def _run_claim(root: Path, args: argparse.Namespace) -> None:
+    try:
+        detail = claim_task(root, args.task, by=args.by, note=args.note or "", force=args.force)
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    if args.json:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return
+    print(f"[why] claimed {detail['id']} · {detail['title']} (@{detail['assignee']})")
+
+
+def _run_unclaim(root: Path, args: argparse.Namespace) -> None:
+    try:
+        detail = unclaim_task(root, args.task, by=args.by, state=args.state, note=args.note or "")
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    if args.json:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return
+    print(f"[why] unclaimed {detail['id']} -> {STATUS_ZH[detail['status']]}")
+
+
+def _run_submit(root: Path, args: argparse.Namespace) -> None:
+    try:
+        detail = submit_task(
+            root, args.task,
+            by=args.by,
+            content=args.content or "",
+            deliverables=args.deliverables,
+            note=args.note or "",
+        )
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    if args.json:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return
+    print(f"[why] submitted {detail['id']} -> 待验收 ({detail['title']})")
+
+
+def _run_approve(root: Path, args: argparse.Namespace) -> None:
+    try:
+        detail = approve_task(
+            root, args.task,
+            by=args.by,
+            note=args.note or "",
+            user_approved=args.user_approved,
+        )
+    except ValueError as e:
+        raise SystemExit(f"[why] {e}")
+    if args.json:
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return
+    print(f"[why] approved {detail['id']} -> 已完成 ({detail['title']})")
 
 
 def main(argv=None) -> None:
@@ -2133,6 +3057,58 @@ def main(argv=None) -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     build_add_parser(sub.add_parser("add", help="append an event (validates, re-renders, inner-git commits)"))
     build_stage_parser(sub.add_parser("stage", help="manage Kanban module columns in configs/tasklog/config.json"))
+
+    lp = sub.add_parser("ls", help="list tasks (supports JSON output for AI agents)")
+    lp.add_argument("--status", help="comma-separated statuses (todo,in_progress,pending_review,blocked,done)")
+    lp.add_argument("--tier", help="comma-separated lifecycle tiers (adr,rfc,spike,archived)")
+    lp.add_argument("--unit", help="filter by unit/module prefix")
+    lp.add_argument("--assignee", help="filter by assignee")
+    lp.add_argument("--unassigned", action="store_true", help="only tasks without assignee")
+    lp.add_argument("--all", action="store_true", help="include done tasks")
+    lp.add_argument("--include-archived", action="store_true", help="include archived tasks when --tier is unset")
+    lp.add_argument("--json", action="store_true", help="output JSON")
+
+    dp = sub.add_parser("delivery", help="show delivery boundary grouped by lifecycle tier (adr/rfc/spike)")
+    dp.add_argument("--tier", help="comma-separated tiers to display (default: adr,rfc,spike)")
+    dp.add_argument("--json", action="store_true", help="output JSON")
+
+    sh = sub.add_parser("show", help="show single task detail")
+    sh.add_argument("task", help="task id or @last")
+    sh.add_argument("--json", action="store_true", help="output JSON")
+
+    cl = sub.add_parser("claim", help="claim a task card (status -> in_progress, assignee -> --by)")
+    cl.add_argument("task", help="task id or @last")
+    cl.add_argument("--by", default="antigravity")
+    cl.add_argument("--note", default="")
+    cl.add_argument("--force", action="store_true")
+    cl.add_argument("--json", action="store_true")
+
+    uc = sub.add_parser("unclaim", help="release a claimed task back to todo/blocked")
+    uc.add_argument("task", help="task id or @last")
+    uc.add_argument("--by", default="antigravity")
+    uc.add_argument("--state", choices=("todo", "blocked"), default="todo")
+    uc.add_argument("--note", default="")
+    uc.add_argument("--json", action="store_true")
+
+    sm = sub.add_parser("submit", help="submit work for human review (status -> pending_review)")
+    sm.add_argument("task", help="task id or @last")
+    sm.add_argument("--by", default="antigravity")
+    sm.add_argument("--content", default="")
+    sm.add_argument("--deliverable", action="append", dest="deliverables")
+    sm.add_argument("--note", default="")
+    sm.add_argument("--json", action="store_true")
+
+    ap = sub.add_parser("approve", help="approve a task as done (agents require --user-approved)")
+    ap.add_argument("task", help="task id or @last")
+    ap.add_argument("--by", default="human")
+    ap.add_argument("--note", default="")
+    ap.add_argument("--user-approved", action="store_true", dest="user_approved")
+    ap.add_argument("--json", action="store_true")
+
+    hk = sub.add_parser("hook", help="lifecycle hook adapter")
+    hk.add_argument("client", choices=("antigravity",))
+    hk.add_argument("event", choices=("session-start", "stop"))
+
     rp = sub.add_parser("render", help="regenerate all HTML views")
     rp.add_argument("--open", action="store_true", help="open index.html in the browser (macOS)")
     sv = sub.add_parser("serve", help="serve the local Kanban board (Ctrl-C to stop)")
@@ -2144,11 +3120,28 @@ def main(argv=None) -> None:
     sub.add_parser("doctor", help="one-shot health check: store/views/hooks/config/goal/lock")
     args = parser.parse_args(argv)
     root = args.root.resolve()
+    if args.cmd == "hook":
+        run_antigravity_hook(root, args.event)
+        return
     root.mkdir(parents=True, exist_ok=True)
     if args.cmd == "add":
         run_add(root, args)
     elif args.cmd == "stage":
         run_stage(root, args)
+    elif args.cmd == "ls":
+        _run_ls(root, args)
+    elif args.cmd == "delivery":
+        _run_delivery(root, args)
+    elif args.cmd == "show":
+        _run_show(root, args)
+    elif args.cmd == "claim":
+        _run_claim(root, args)
+    elif args.cmd == "unclaim":
+        _run_unclaim(root, args)
+    elif args.cmd == "submit":
+        _run_submit(root, args)
+    elif args.cmd == "approve":
+        _run_approve(root, args)
     elif args.cmd == "serve":
         run_serve(root, args)
     elif args.cmd == "brief":
@@ -2156,7 +3149,7 @@ def main(argv=None) -> None:
     elif args.cmd == "nudge":
         run_nudge(root)
     elif args.cmd == "doctor":
-        run_doctor(root, REPO_ROOT)
+        run_doctor(root, _repo_for(root))
     else:
         run_render(root, args)
 

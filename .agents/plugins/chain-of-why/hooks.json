@@ -1,0 +1,18 @@
+{
+  "chain-of-why": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ../../../scripts/render_tasklog.py hook antigravity session-start",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../../../scripts/render_tasklog.py hook antigravity stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

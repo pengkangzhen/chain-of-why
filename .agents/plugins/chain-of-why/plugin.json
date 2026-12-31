@@ -1,0 +1,11 @@
+{
+  "name": "chain-of-why",
+  "displayName": "Chain of Why",
+  "version": "1.0.0",
+  "description": "Local Kanban task queue and append-only decision log for exploratory research: list pending cards, claim tasks, log findings/decisions, and submit deliverables for human review.",
+  "suggestedPrompts": [
+    "查看当前看板上待认领的任务卡片",
+    "认领一张未完成任务并开始推进",
+    "总结已完成的任务与待验收交付物"
+  ]
+}

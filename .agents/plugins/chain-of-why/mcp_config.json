@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "chain-of-why": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "SCRIPT=\"${PLUGIN_ROOT}/../../../scripts/mcp_server.py\"; if [ ! -f \"$SCRIPT\" ]; then SCRIPT=\"scripts/mcp_server.py\"; fi; exec python3 \"$SCRIPT\""
+      ]
+    }
+  }
+}
