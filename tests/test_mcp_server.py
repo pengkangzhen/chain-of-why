@@ -251,9 +251,36 @@ def test_antigravity_plugin_bundle_valid():
     assert "chain-of-why" in mcp_cfg["mcpServers"]
 
     hooks_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))
-    assert "SessionStart" in hooks_cfg["chain-of-why"]
-    assert "Stop" in hooks_cfg["chain-of-why"]
+    assert hooks_cfg == {}
 
     skill_md = (PLUGIN_DIR / "skills" / "chain-of-why" / "SKILL.md").read_text(encoding="utf-8")
     assert skill_md.startswith("---\nname: chain-of-why\n")
     assert "why_claim_task" in skill_md and "why_submit_task" in skill_md
+
+
+def test_why_list_tasks_reports_drift_and_lag_counts(tmp_path):
+    repo = tmp_path / "proj"
+    whylog = repo / ".whylog"
+    whylog.mkdir(parents=True)
+    server = _load_mcp()
+    server.core.append_event(whylog, {
+        "ts": "2026-01-01T10:00", "by": "human", "task": "T-20260101-1",
+        "type": "task.new", "title": "old missing", "unit": "1-risk",
+        "deliverables": [{"label": "gone", "url": "docs/gone.md"}],
+    })
+    server.core.append_event(whylog, {
+        "ts": "2026-02-01T10:00", "by": "human", "task": "T-20260201-1",
+        "type": "task.new", "title": "active", "unit": "1-risk",
+    })
+    for i in range(4):
+        server.core.append_event(whylog, {
+            "ts": f"2026-02-01T10:0{i + 1}", "by": "human", "task": "T-20260201-1",
+            "type": "obs", "text": f"obs {i}",
+        })
+    is_err, res = _call_tool(server, "why_list_tasks", {"project_dir": str(repo)})
+    assert is_err is False
+    assert res["ok"] is True
+    assert res["count"] == 2
+    assert res["drifted_count"] == 1
+    assert res["lagging_count"] == 1
+

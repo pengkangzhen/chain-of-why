@@ -349,7 +349,159 @@ def _merge_deliverables(existing: list[dict], incoming: list) -> list[dict]:
     return merged
 
 
-def task_summary_dict(task: dict, tasks: dict, stages: list, *, include_events: bool = False) -> dict:
+DRIFT_GRACE_S = 60
+LAG_DAYS_THRESHOLD = 14
+LAG_EVENTS_THRESHOLD = 5
+
+
+def _parse_ts_epoch(ts: str) -> float | None:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _normalize_local_deliverable_path(url: str) -> str | None:
+    raw = str(url or "").strip()
+    if not raw or raw.startswith(("http://", "https://", "mailto:", "file://")):
+        return None
+    raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw or None
+
+
+def _git_dirty_paths(repo: Path) -> set[str] | None:
+    if not (repo / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "-C", str(repo), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    dirty: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        entry = line[3:].strip()
+        if " -> " in entry:
+            entry = entry.split(" -> ", 1)[1].strip()
+        if len(entry) >= 2 and entry[0] == '"' and entry[-1] == '"':
+            entry = entry[1:-1]
+        if entry:
+            dirty.add(entry)
+    return dirty
+
+
+def _git_last_commit_epoch(repo: Path, rel_path: str) -> float | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%ct", "--", rel_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = proc.stdout.strip()
+    if proc.returncode == 0 and out.isdigit():
+        return float(out)
+    return None
+
+
+def _compute_task_drift(
+    task: dict,
+    repo: Path | None,
+    dirty_paths: set[str] | None = None,
+) -> list[dict]:
+    if repo is None or (task.get("tier") or DEFAULT_TIER) == "archived":
+        return []
+    card_epoch = _parse_ts_epoch(task.get("ts1") or "")
+    is_done = task.get("status") == "done"
+    is_git = (repo / ".git").exists()
+    repo_resolved = repo.resolve()
+    drifts: list[dict] = []
+    for d in _effective_deliverables(task):
+        rel = _normalize_local_deliverable_path(str(d.get("url") or ""))
+        if not rel:
+            continue
+        p = Path(rel)
+        if p.is_absolute():
+            full = p
+        else:
+            try:
+                full = (repo_resolved / p).resolve()
+                full.relative_to(repo_resolved)
+            except (OSError, ValueError):
+                continue
+        if not full.exists():
+            drifts.append({"path": rel, "kind": "missing"})
+            continue
+        if is_done or card_epoch is None:
+            continue
+        try:
+            mtime = full.stat().st_mtime
+        except OSError:
+            continue
+        if mtime <= card_epoch + DRIFT_GRACE_S:
+            continue
+        effective_ts = mtime
+        if is_git and dirty_paths is not None and rel not in dirty_paths:
+            commit_ts = _git_last_commit_epoch(repo, rel)
+            if commit_ts is not None:
+                if commit_ts <= card_epoch + DRIFT_GRACE_S:
+                    continue
+                effective_ts = commit_ts
+        file_ts = datetime.fromtimestamp(effective_ts).strftime("%Y-%m-%dT%H:%M")
+        drifts.append({"path": rel, "kind": "modified_after_card", "file_ts": file_ts})
+    return drifts
+
+
+def _compute_task_lag(task: dict, tasks: dict, latest_ts: str | None) -> dict | None:
+    if (task.get("tier") or DEFAULT_TIER) == "archived" or task.get("status") == "done":
+        return None
+    if not latest_ts:
+        return None
+    card_ts = task.get("ts1") or ""
+    card_epoch = _parse_ts_epoch(card_ts)
+    latest_epoch = _parse_ts_epoch(latest_ts)
+    if card_epoch is None or latest_epoch is None:
+        return None
+    behind_days = int((latest_epoch - card_epoch) // 86400)
+    if behind_days < LAG_DAYS_THRESHOLD:
+        return None
+    tid = task["id"]
+    newer_events = sum(
+        1
+        for other_id, other in tasks.items()
+        if other_id != tid
+        for ev in other["events"]
+        if str(ev.get("ts") or "") > card_ts
+    )
+    if newer_events < LAG_EVENTS_THRESHOLD:
+        return None
+    return {"behind_latest_days": behind_days, "newer_project_events": newer_events}
+
+
+def task_summary_dict(
+    task: dict,
+    tasks: dict,
+    stages: list,
+    *,
+    include_events: bool = False,
+    repo: Path | None = None,
+    dirty_paths: set[str] | None = None,
+    latest_ts: str | None = None,
+) -> dict:
     tid = task["id"]
     st = task["status"]
     tier = task.get("tier") or DEFAULT_TIER
@@ -391,6 +543,14 @@ def task_summary_dict(task: dict, tasks: dict, stages: list, *, include_events: 
             for x in tasks.values() for e in x["events"]
             if e["type"] == "link" and e.get("to") == tid
         ]
+    if repo is not None:
+        drift = _compute_task_drift(task, repo, dirty_paths)
+        if drift:
+            out["drift"] = drift
+    if latest_ts is not None:
+        lag = _compute_task_lag(task, tasks, latest_ts)
+        if lag:
+            out["lag"] = lag
     return out
 
 
@@ -459,7 +619,13 @@ def list_tasks(
             continue
         out.append(t)
     out.sort(key=lambda t: (t["ts1"], t["id"]), reverse=True)
-    return [task_summary_dict(t, tasks, stages) for t in out]
+    repo = _repo_for(root)
+    dirty_paths = _git_dirty_paths(repo)
+    latest_ts = max((t["ts1"] for t in tasks.values() if t.get("ts1")), default=None)
+    return [
+        task_summary_dict(t, tasks, stages, repo=repo, dirty_paths=dirty_paths, latest_ts=latest_ts)
+        for t in out
+    ]
 
 
 def get_task_detail(root: Path, task_id: str) -> dict:
@@ -467,8 +633,19 @@ def get_task_detail(root: Path, task_id: str) -> dict:
     tasks = build_tasks(load_events(root))
     if resolved not in tasks:
         raise ValueError(f"未知任务：{resolved}")
-    stages = load_stages(_repo_for(root))
-    return task_summary_dict(tasks[resolved], tasks, stages, include_events=True)
+    repo = _repo_for(root)
+    stages = load_stages(repo)
+    dirty_paths = _git_dirty_paths(repo)
+    latest_ts = max((t["ts1"] for t in tasks.values() if t.get("ts1")), default=None)
+    return task_summary_dict(
+        tasks[resolved],
+        tasks,
+        stages,
+        include_events=True,
+        repo=repo,
+        dirty_paths=dirty_paths,
+        latest_ts=latest_ts,
+    )
 
 
 def claim_task(root: Path, task_id: str, *, by: str, note: str = "", force: bool = False) -> dict:

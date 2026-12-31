@@ -970,3 +970,103 @@ def test_server_api_parent_lineage_validation(tmp_path):
         srv.server_close()
 
 
+def test_drift_modified_missing_and_clean(tmp_path):
+    import os
+    from datetime import datetime
+    repo = tmp_path / "proj"
+    whylog = repo / ".whylog"
+    docs = repo / "docs"
+    docs.mkdir(parents=True)
+    whylog.mkdir(parents=True)
+    doc = docs / "model.md"
+    doc.write_text("v1", encoding="utf-8")
+    t1 = datetime.fromisoformat("2026-01-10T10:00").timestamp()
+    t2 = datetime.fromisoformat("2026-01-12T10:00").timestamp()
+    os.utime(doc, (t1, t1))
+
+    mod.append_event(whylog, {
+        "ts": "2026-01-10T10:00", "by": "human", "task": "T-20260110-1",
+        "type": "task.new", "title": "clean card", "unit": "1-risk",
+        "deliverables": [{"label": "model", "url": "docs/model.md"}],
+    })
+    mod.append_event(whylog, {
+        "ts": "2026-01-10T10:00", "by": "human", "task": "T-20260110-2",
+        "type": "task.new", "title": "missing card", "unit": "1-risk",
+        "deliverables": [{"label": "gone", "url": "docs/gone.md"}],
+    })
+    items = {it["id"]: it for it in mod.list_tasks(whylog)}
+    assert "drift" not in items["T-20260110-1"]
+    assert "lag" not in items["T-20260110-1"]
+    assert items["T-20260110-2"]["drift"] == [{"path": "docs/gone.md", "kind": "missing"}]
+
+    # bump mtime past card ts1 -> modified_after_card
+    os.utime(doc, (t2, t2))
+    items = {it["id"]: it for it in mod.list_tasks(whylog)}
+    assert items["T-20260110-1"]["drift"][0]["kind"] == "modified_after_card"
+    assert items["T-20260110-1"]["drift"][0]["path"] == "docs/model.md"
+    detail = mod.get_task_detail(whylog, "T-20260110-1")
+    assert detail["drift"][0]["kind"] == "modified_after_card"
+
+
+def test_drift_git_clean_mtime_immune(tmp_path):
+    import os
+    import subprocess
+    from datetime import datetime
+    repo = tmp_path / "gitproj"
+    whylog = repo / ".whylog"
+    docs = repo / "docs"
+    docs.mkdir(parents=True)
+    whylog.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    doc = docs / "spec.md"
+    doc.write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "docs/spec.md"], check=True)
+    env = dict(os.environ, GIT_AUTHOR_DATE="2026-01-10T10:00:00", GIT_COMMITTER_DATE="2026-01-10T10:00:00")
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True, env=env)
+
+    mod.append_event(whylog, {
+        "ts": "2026-01-11T10:00", "by": "human", "task": "T-20260111-1",
+        "type": "task.new", "title": "git card", "unit": "1-risk",
+        "deliverables": [{"label": "spec", "url": "docs/spec.md"}],
+    })
+    # bump mtime on clean working tree -> no drift
+    future = datetime.fromisoformat("2026-01-20T10:00").timestamp()
+    os.utime(doc, (future, future))
+    assert "drift" not in mod.get_task_detail(whylog, "T-20260111-1")
+
+    # modify file (dirty working tree) -> modified_after_card
+    doc.write_text("v2 updated\n", encoding="utf-8")
+    os.utime(doc, (future + 60, future + 60))
+    detail = mod.get_task_detail(whylog, "T-20260111-1")
+    assert detail["drift"][0]["kind"] == "modified_after_card"
+
+
+def test_relative_lag_immune_to_global_pause(tmp_path):
+    repo = tmp_path / "proj"
+    whylog = repo / ".whylog"
+    whylog.mkdir(parents=True)
+    mod.append_event(whylog, {
+        "ts": "2026-01-01T10:00", "by": "human", "task": "T-20260101-1",
+        "type": "task.new", "title": "old open", "unit": "1-risk",
+    })
+    # No newer events in ledger -> must NOT lag even if wall-clock is much later
+    assert "lag" not in mod.get_task_detail(whylog, "T-20260101-1")
+
+    # Add 5 newer events on another task 31 days later
+    mod.append_event(whylog, {
+        "ts": "2026-02-01T10:00", "by": "human", "task": "T-20260201-1",
+        "type": "task.new", "title": "active", "unit": "1-risk",
+    })
+    for i in range(4):
+        mod.append_event(whylog, {
+            "ts": f"2026-02-01T10:0{i + 1}", "by": "human", "task": "T-20260201-1",
+            "type": "obs", "text": f"obs {i}",
+        })
+    items = {it["id"]: it for it in mod.list_tasks(whylog)}
+    assert items["T-20260101-1"]["lag"] == {"behind_latest_days": 31, "newer_project_events": 5}
+    assert "lag" not in items["T-20260201-1"]
+
+
+

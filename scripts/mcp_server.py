@@ -282,7 +282,14 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             include_archived=bool(args.get("include_archived", False)),
             include_done=bool(args.get("include_done", True)),
         )
-        return {"ok": True, "count": len(items), "tasks": items}
+        res: dict[str, Any] = {"ok": True, "count": len(items), "tasks": items}
+        drifted = sum(1 for it in items if it.get("drift"))
+        lagging = sum(1 for it in items if it.get("lag"))
+        if drifted:
+            res["drifted_count"] = drifted
+        if lagging:
+            res["lagging_count"] = lagging
+        return res
 
     if name == "why_get_task":
         task_id = str(args.get("task_id") or "").strip()

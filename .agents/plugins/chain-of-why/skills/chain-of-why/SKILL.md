@@ -11,14 +11,15 @@ description: >-
 
 # Chain of Why — 任务卡片认领、裂变与边界规程
 
-本地 `.whylog/chain.jsonl` 是唯一写入源；`.whylog/tasks.json` 是自动投影的合并终态 JSON 快照（供程序与 AI 按需读取）；`.whylog/view/*.html` 是面向人类的交互看板。
+本地 `.whylog/chain.jsonl` 是唯一写入源；`.whylog/tasks.json` 是自动投影的合并终态 JSON 快照（供外部程序及无 MCP 环境按需读取）；`.whylog/view/*.html` 是面向人类的交互看板。
 
-优先调用 MCP 工具（`why_*`）；若当前环境未挂载 MCP（如 Claude Code / Codex），则回退到 CLI `python3 scripts/render_tasklog.py`（或直接按需读取 `.whylog/tasks.json`）。**无需常驻 Hook 开局注入或关键词拦截，按需拉取即可。**
+**已挂载 MCP 时，一律通过 `why_*` 工具按需查询，禁止用 `read_file` 全量读取 `.whylog/tasks.json` 或 `.whylog/chain.jsonl`**（避免把历史 `done`/`archived` 记录整本塞进上下文，也避免与 MCP 重复读取）。仅在未挂载 MCP 的环境（如 Claude Code / Codex）才回退到 CLI `python3 scripts/render_tasklog.py` 或按需读取 `.whylog/tasks.json`。**无需常驻 Hook 开局注入或关键词拦截，按需拉取即可。**
 
 ## 工具对照表
 
 | 动作 | MCP 工具（优先） | CLI 回退 |
 |---|---|---|
+| 查看未结进度 / 接下来做什么 | `why_list_tasks(include_done=false)` | `python3 scripts/render_tasklog.py ls --json` |
 | 查看待认领任务 | `why_list_tasks(status="todo", unassigned_only=true)` | `python3 scripts/render_tasklog.py ls --status todo --unassigned --json` |
 | 按层查交付边界 | `why_list_tasks(tier="adr")` | `python3 scripts/render_tasklog.py delivery --tier adr`（或读 `.whylog/tasks.json`） |
 | 读取单卡详情 | `why_get_task(task_id=...)` | `python3 scripts/render_tasklog.py show <ID> --json` |
@@ -36,7 +37,8 @@ description: >-
 3. **遇分叉即裂变，禁污染 ADR 主文档**：
    - 修改已定案 `adr` 文档时，仅限于修复 Bug 或补全已拍板细节；
    - 若对话中衍生出新思路、候选对比方案或未拍板构想，**禁止写入原 ADR 主文档**——必须物理拆到 `rfc/` 或 `spikes/`，并调用 `why_create_task(..., parent=<ADR_ID>, tier="rfc"|"spike")` 绑定父卡。
-4. **交付边界按需拉取**：凡涉及项目进展总结、模型/I/O 盘点或对外业务汇报，先查 `why_list_tasks(tier="adr")` 或 `.whylog/tasks.json`，**仅 `adr` 可纳入正式交付清单**；`rfc` 单列为待决策项；`spike` 与 `archived` 严禁混入。
+4. **交付边界按需拉取**：凡涉及项目进展总结、模型/I/O 盘点或对外业务汇报，优先调用 `why_list_tasks(tier="adr")`（无 MCP 时回退 CLI `delivery --tier adr` 或 `.whylog/tasks.json`），**仅 `adr` 可纳入正式交付清单**；`rfc` 单列为待决策项；`spike` 与 `archived` 严禁混入。
+5. **漂移与滞后校准（防上下文腐烂）**：若 `why_list_tasks` / `why_get_task` 返回的卡片带有 `drift`（`modified_after_card` 文件比卡片新，或 `missing` 文件缺失）或 `lag`（相对项目最新活动明显滞后），**不得把卡片旧摘要直接当作当前事实**——应先核对关联文件或用 `git log --since=<ts1> -- <path>` 检查增量改动，并在回复中明确提示用户是否同步更新或归档该卡。
 
 ## 标准认领与执行流程
 
