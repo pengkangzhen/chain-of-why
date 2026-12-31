@@ -891,6 +891,22 @@ def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
     assert f"↳ {pid}" in idx_html
     assert "⎇ 衍生 1" in idx_html
     assert 'id="task-parent"' in idx_html
+    assert "#kb-status-board .kc-subdrawer{display:none}" in idx_html
+    assert '<details class="kc-subdrawer" data-has-spike="1">' in idx_html
+    assert f'class="kc-subrow tier-spike" data-sub-id="{cid}"' in idx_html
+    assert f'class="kb-ibtn js-edit-sub" data-id="{cid}"' in idx_html
+    assert f'class="kc-sub-add js-add-child" data-parent="{pid}" data-unit="1-risk"' in idx_html
+    assert f'data-nested-in="{pid}"' in idx_html
+
+    # Cross-module child keeps data-nested-in=""
+    mod.main(["--root", str(root), "add", "task",
+              "--title", "跨模块子任务", "--unit", "0-data",
+              "--tier", "rfc", "--parent", pid])
+    cid_cross = mod.resolve_task_ref(root, "@last")
+    tasks_cross = mod.build_tasks(mod.load_events(root))
+    idx_cross = mod.index_page(tasks_cross, [("0-data", "数据基建"), ("1-risk", "风险量化")])
+    m_cross = re.search(rf'<article[^>]*id="{cid_cross}"[^>]*>', idx_cross)
+    assert m_cross and 'data-nested-in=""' in m_cross.group(0)
 
     parent_html = mod.task_page(tasks[pid], tasks, stages=[("1-risk", "风险量化")])
     assert "<h2>衍生子任务（1）</h2>" in parent_html

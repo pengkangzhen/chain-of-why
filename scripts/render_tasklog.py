@@ -758,7 +758,32 @@ background:#f3f4f6;color:#4b5563;max-width:190px;overflow:hidden;text-overflow:e
 .kc-pill.is-mod{background:#eef2ff;color:#3730a3;font-weight:600}
 .kc-pill.is-inb{background:#ccfbf1;color:#0f766e;font-weight:600}
 .kc-pill.is-parent{background:#f8fafc;color:#475569;border:1px solid #e2e8f0}
-.kc-pill.is-fork{background:#fefce8;color:#854d0e;border:1px solid #fef08a;font-weight:600}
+.kc-pill.is-fork{background:#fefce8;color:#854d0e;border:1px solid #fef08a;font-weight:600;cursor:pointer;font-family:inherit}
+.kc-pill.is-fork:hover{background:#fef08a}
+.kb-card.is-nested-hidden{display:none}
+#kb-status-board .kc-subdrawer{display:none}
+.kc-subdrawer{margin-top:8px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;overflow:hidden}
+.kc-subdrawer>summary{display:flex;align-items:center;gap:6px;padding:5px 8px;font-size:11.5px;color:#475569;cursor:pointer;list-style:none;user-select:none;flex-wrap:wrap}
+.kc-subdrawer>summary::-webkit-details-marker{display:none}
+.kc-subdrawer>summary::before{content:"▸";font-size:10px;color:#64748b}
+.kc-subdrawer[open]>summary::before{content:"▾"}
+.kc-subdrawer>summary:hover{background:#f1f5f9;color:var(--ink)}
+.kc-sub-cnt{display:inline-flex;gap:4px;margin-left:auto;align-items:center}
+.kc-sublist{display:flex;flex-direction:column;gap:5px;padding:6px 8px 8px;border-top:1px solid #e2e8f0;background:#fcfdff}
+.kc-subrow{padding:6px 7px;border-radius:6px;background:#fff;border:1px solid #e2e8f0;border-left:3px solid #94a3b8}
+.kc-subrow.tier-adr{border-left-color:#15803d}
+.kc-subrow.tier-rfc{border-left-color:#b45309}
+.kc-subrow.tier-spike{border-left-color:#4f46e5}
+.kc-subrow.is-hit{box-shadow:0 0 0 1.5px var(--blue)}
+.kc-sub-head{display:flex;align-items:flex-start;gap:5px;justify-content:space-between}
+.kc-sub-main{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0;flex:1}
+.kc-sub-title{font-size:12px;font-weight:600;color:#1e293b;line-height:1.35;word-break:break-word;text-decoration:none}
+.kc-sub-title:hover{color:var(--blue);text-decoration:underline}
+.kc-sub-acts{flex:none;display:flex;gap:1px}
+.kc-sub-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px;font-size:10.5px;color:var(--muted)}
+.kc-sub-meta .kc-deliv{font-size:10.5px;padding:0 5px}
+.kc-sub-add{border:1px dashed #cbd5e1;background:transparent;border-radius:6px;padding:3px 7px;font-size:11px;color:var(--muted);cursor:pointer;text-align:left;transition:background .12s,border-color .12s,color .12s}
+.kc-sub-add:hover{background:#fff;border-color:#94a3b8;color:var(--ink)}
 .kc-sum{margin:8px 0 0;font-size:12.5px;line-height:1.55;color:#374151;
 display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;white-space:pre-line}
 .kc-sum.is-empty{color:#9ca3af;font-style:italic}
@@ -1025,15 +1050,24 @@ def kanban_board(tasks: dict, stages: list) -> str:
     module, content, deliverable links, assignee badge, review bar, and reasoning chain."""
     cols = board_columns(tasks, stages)
 
+    col_of: dict[str, tuple[str, str]] = {}
+    for col in cols:
+        for t in col["tasks"]:
+            col_of[t["id"]] = (col["kind"], col["key"])
+
     inbound: dict[str, int] = {}
-    children_count: dict[str, int] = {}
+    children_by_parent: dict[str, list[dict]] = {}
     for t in tasks.values():
         p = t.get("parent")
-        if p and p in tasks and p != t["id"]:
-            children_count[p] = children_count.get(p, 0) + 1
+        tier_t = t.get("tier") or DEFAULT_TIER
+        if p and p in tasks and p != t["id"] and tier_t != "archived":
+            children_by_parent.setdefault(p, []).append(t)
         for e in t["events"]:
             if e["type"] == "link" and e.get("to") in tasks and e["to"] != t["id"]:
                 inbound[e["to"]] = inbound.get(e["to"], 0) + 1
+    for p_kids in children_by_parent.values():
+        p_kids.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
+    children_count = {p: len(p_kids) for p, p_kids in children_by_parent.items()}
 
     col_htmls: list[str] = []
     for col in cols:
@@ -1045,6 +1079,12 @@ def kanban_board(tasks: dict, stages: list) -> str:
             inb = inbound.get(tid, 0)
             fork_n = children_count.get(tid, 0)
             par_id = (t.get("parent") or "").strip()
+            nested_in = (
+                par_id
+                if (par_id and par_id in tasks and tier != "archived"
+                    and col_of.get(tid) == col_of.get(par_id))
+                else ""
+            )
             assignee = (t.get("assignee") or "").strip()
             pills = [
                 f'<span class="tier-pill tier-{tier}" title="生命周期">{esc(TIER_SHORT_ZH.get(tier, tier))}</span>',
@@ -1059,7 +1099,10 @@ def kanban_board(tasks: dict, stages: list) -> str:
                 par_title = tasks[par_id]["title"] if par_id in tasks else par_id
                 pills.append(f'<span class="kc-pill is-parent" title="派生自：{esc(par_title)}">↳ {esc(par_id)}</span>')
             if fork_n:
-                pills.append(f'<span class="kc-pill is-fork" title="点击标题查看衍生子任务">⎇ 衍生 {fork_n}</span>')
+                pills.append(
+                    f'<button type="button" class="kc-pill is-fork js-toggle-subdrawer" '
+                    f'title="点击展开/收起衍生子任务">⎇ 衍生 {fork_n}</button>'
+                )
             if inb:
                 pills.append(f'<span class="kc-pill is-inb" title="被其他任务衔接">↩{inb}</span>')
 
@@ -1080,6 +1123,50 @@ def kanban_board(tasks: dict, stages: list) -> str:
                     '<button type="button" class="kc-rev-btn is-approve js-approve-task">✓ 验收通过</button>'
                     '<button type="button" class="kc-rev-btn is-reject js-reject-task">↩ 退回待办</button>'
                     '</div>')
+
+            kids = children_by_parent.get(tid) or []
+            subdrawer_html = ""
+            if kids:
+                has_spike = any((sk.get("tier") or DEFAULT_TIER) == "spike" for sk in kids)
+                tier_badges = []
+                for tr_k in ("adr", "rfc", "spike"):
+                    tr_n = sum(1 for sk in kids if (sk.get("tier") or DEFAULT_TIER) == tr_k)
+                    if tr_n:
+                        short_lbl = TIER_SHORT_ZH[tr_k].split()[-1]
+                        tier_badges.append(f'<span class="tier-pill tier-{tr_k}">{tr_n} {esc(short_lbl)}</span>')
+                sub_rows: list[str] = []
+                for sk in kids:
+                    sk_id, sk_st = sk["id"], sk["status"]
+                    sk_tier = sk.get("tier") or DEFAULT_TIER
+                    sk_delivs = "".join(_deliverable_link_html(d) for d in _effective_deliverables(sk))
+                    sk_approve = (
+                        f'<button type="button" class="kb-ibtn js-approve-sub" data-id="{esc(sk_id)}" title="验收通过">✓</button>'
+                        if sk_st == "pending_review" else ""
+                    )
+                    sub_rows.append(
+                        f'<div class="kc-subrow tier-{sk_tier}" data-sub-id="{esc(sk_id)}" '
+                        f'data-sub-tier="{sk_tier}" data-sub-st="{sk_st}">'
+                        f'<div class="kc-sub-head">'
+                        f'<div class="kc-sub-main">'
+                        f'<i class="sdot" style="background:{STATUS_DOT[sk_st]}" title="{esc(STATUS_ZH.get(sk_st, sk_st))}"></i>'
+                        f'<span class="tier-pill tier-{sk_tier}">{esc(TIER_SHORT_ZH.get(sk_tier, sk_tier))}</span>'
+                        f'<a class="kc-sub-title" href="{esc(sk_id)}.html">{esc(sk["title"])}</a>'
+                        f'</div>'
+                        f'<span class="kc-sub-acts">{sk_approve}'
+                        f'<button type="button" class="kb-ibtn js-edit-sub" data-id="{esc(sk_id)}" title="编辑子任务">✎</button>'
+                        f'</span></div>'
+                        f'<div class="kc-sub-meta">'
+                        f'<span class="chip c-{sk_st}">{esc(STATUS_ZH.get(sk_st, sk_st))}</span>'
+                        f'<span class="kc-date">{esc(sk_id)}</span>{sk_delivs}</div></div>'
+                    )
+                subdrawer_html = (
+                    f'<details class="kc-subdrawer" data-has-spike="{1 if has_spike else 0}">'
+                    f'<summary>衍生 {len(kids)}<span class="kc-sub-cnt">{"".join(tier_badges)}</span></summary>'
+                    f'<div class="kc-sublist">{"".join(sub_rows)}'
+                    f'<button type="button" class="kc-sub-add js-add-child" data-parent="{esc(tid)}" '
+                    f'data-unit="{esc(t["unit"])}">+ 裂变子任务</button>'
+                    f'</div></details>'
+                )
 
             d0, d1 = t["ts0"][5:10], t["ts1"][5:10]
             date_span = d0 if d0 == d1 else f"{d0} ~ {d1}"
@@ -1104,7 +1191,7 @@ def kanban_board(tasks: dict, stages: list) -> str:
                 f'data-col-kind="{col["kind"]}" data-col-key="{esc(col["key"])}" '
                 f'data-has-deliv="{1 if delivs else 0}" '
                 f'data-title="{esc(t["title"])}" data-unit="{esc(t["unit"])}" '
-                f'data-parent="{esc(par_id)}" data-purpose="{esc(pur)}" '
+                f'data-parent="{esc(par_id)}" data-nested-in="{esc(nested_in)}" data-purpose="{esc(pur)}" '
                 f'data-content="{esc(t.get("content") or "")}" '
                 f'data-deliverables="{esc(delivs_json)}" draggable="true">'
                 f'<div class="kc-top">'
@@ -1115,6 +1202,7 @@ def kanban_board(tasks: dict, stages: list) -> str:
                 f'{review_html}'
                 f'<div class="kc-foot"><span class="kc-date" title="{esc(t["ts0"])} ~ {esc(t["ts1"])}">'
                 f'{esc(date_span)}</span><span title="任务 ID">{esc(tid)}</span></div>'
+                f'{subdrawer_html}'
                 f'{chain_html}</article>')
 
         body = "".join(cards) if cards else '<div class="kb-empty">暂无任务</div>'
@@ -1287,16 +1375,58 @@ function cardHit(c){
 function apply(){
  const ab=activeBoard();
  if(!ab)return;
+ const s=q.value.trim().toLowerCase();
  let vis=0,tot=0;
- ab.querySelectorAll('.kb-col').forEach(col=>{
-  const cards=col.querySelectorAll('.kb-card');
-  let cv=0;
-  cards.forEach(c=>{const ok=cardHit(c);c.classList.toggle('no-hit',!ok);if(ok)cv++;});
-  tot+=cards.length;vis+=cv;
-  col.classList.toggle('is-empty',cv===0);
-  const cnt=col.querySelector('.kb-cnt');
-  if(cnt)cnt.textContent=(cv===cards.length)?(cards.length+' 项'):(cv+' / '+cards.length+' 项');
- });
+ if(viewMode==='status'){
+  ab.querySelectorAll('.kb-col').forEach(col=>{
+   const cards=col.querySelectorAll('.kb-card');
+   let cv=0;
+   cards.forEach(c=>{
+    c.classList.remove('is-nested-hidden');
+    const ok=cardHit(c);c.classList.toggle('no-hit',!ok);if(ok)cv++;});
+   tot+=cards.length;vis+=cv;
+   col.classList.toggle('is-empty',cv===0);
+   const cnt=col.querySelector('.kb-cnt');
+   if(cnt)cnt.textContent=(cv===cards.length)?(cards.length+' 项'):(cv+' / '+cards.length+' 项');
+  });
+  document.querySelectorAll('.kc-subrow.is-hit').forEach(r=>r.classList.remove('is-hit'));
+ }else{
+  const rawHit=new Map();
+  ab.querySelectorAll('.kb-card').forEach(c=>rawHit.set(c.dataset.id,cardHit(c)));
+  ab.querySelectorAll('.kb-col').forEach(col=>{
+   const cards=[...col.querySelectorAll('.kb-card')];
+   let colShown=0,colTopTotal=0;
+   cards.forEach(c=>{
+    const ni=c.dataset.nestedIn||'';
+    const par=ni?document.getElementById(ni):null;
+    const nested=!!(ni&&par&&col.contains(par)&&rawHit.get(ni));
+    if(nested){
+     c.classList.add('is-nested-hidden');
+     c.classList.remove('no-hit');
+    }else{
+     c.classList.remove('is-nested-hidden');
+     colTopTotal++;
+     const ok=!!rawHit.get(c.dataset.id);
+     c.classList.toggle('no-hit',!ok);
+     if(ok)colShown++;
+    }
+    const drawer=c.querySelector('.kc-subdrawer');
+    if(drawer){
+     let anySubHit=false;
+     drawer.querySelectorAll('.kc-subrow').forEach(row=>{
+      const rhit=!!(s&&row.textContent.toLowerCase().includes(s));
+      row.classList.toggle('is-hit',rhit);
+      if(rhit)anySubHit=true;
+     });
+     if(s&&anySubHit&&!c.classList.contains('no-hit'))drawer.open=true;
+    }
+   });
+   tot+=colTopTotal;vis+=colShown;
+   col.classList.toggle('is-empty',colShown===0);
+   const cnt=col.querySelector('.kb-cnt');
+   if(cnt)cnt.textContent=(colShown===colTopTotal)?(colTopTotal+' 项'):(colShown+' / '+colTopTotal+' 项');
+  });
+ }
  document.getElementById('cnt').textContent=vis+' / '+tot+' 任务';}
 q.addEventListener('input',apply);
 document.querySelectorAll('.vseg').forEach(b=>b.addEventListener('click',()=>setViewMode(b.dataset.v)));
@@ -1304,6 +1434,10 @@ document.querySelectorAll('.tch[data-tf]').forEach(b=>b.addEventListener('click'
  const tf=b.dataset.tf;
  if(activeTiers.has(tf)){activeTiers.delete(tf);b.classList.remove('on');}
  else{activeTiers.add(tf);b.classList.add('on');}
+ if(tf==='spike'){
+  const showSp=activeTiers.has('spike');
+  document.querySelectorAll('.kc-subdrawer[data-has-spike="1"]').forEach(d=>{d.open=showSp;});
+ }
  apply();}));
 document.querySelectorAll('.fch[data-f]').forEach(b=>b.addEventListener('click',()=>{
  document.querySelectorAll('.fch[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');
@@ -1414,8 +1548,9 @@ document.querySelectorAll('.js-add-card').forEach(b=>b.addEventListener('click',
  if(col.dataset.kind==='stage')setColSelect(col.dataset.key);
  else setColSelect('misc');
  dlgTask.showModal();}));
-document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click',()=>{
- const c=b.closest('.kb-card');taskMode='update';taskId=c.dataset.id;
+function openEditDialogForCard(c){
+ if(!c)return;
+ taskMode='update';taskId=c.dataset.id;
  document.getElementById('dlg-task-title').textContent='编辑卡片 · '+taskId;
  document.getElementById('task-title').value=c.dataset.title;
  document.getElementById('task-status').value=c.dataset.st;
@@ -1431,6 +1566,39 @@ document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click'
  document.getElementById('task-archive-btn').hidden=false;
  document.getElementById('task-err').textContent='';
  setColSelect(c.dataset.unit);
+ dlgTask.showModal();}
+document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click',()=>{
+ openEditDialogForCard(b.closest('.kb-card'));}));
+document.querySelectorAll('.js-edit-sub').forEach(b=>b.addEventListener('click',e=>{
+ e.stopPropagation();
+ openEditDialogForCard(document.getElementById(b.dataset.id));}));
+document.querySelectorAll('.js-approve-sub').forEach(b=>b.addEventListener('click',async e=>{
+ e.stopPropagation();
+ try{await api('/api/tasks/'+encodeURIComponent(b.dataset.id)+'/approve',{});location.reload();}
+ catch(err){alert(err.message);}}));
+document.querySelectorAll('.js-toggle-subdrawer').forEach(b=>b.addEventListener('click',e=>{
+ e.stopPropagation();
+ const card=b.closest('.kb-card');
+ const d=card?.querySelector('.kc-subdrawer');
+ if(d&&viewMode==='module')d.open=!d.open;}));
+document.querySelectorAll('.js-add-child').forEach(b=>b.addEventListener('click',e=>{
+ e.stopPropagation();
+ taskMode='add';taskId='';
+ document.getElementById('dlg-task-title').textContent='裂变子任务 · '+b.dataset.parent;
+ document.getElementById('task-title').value='';
+ document.getElementById('task-status').value='todo';
+ document.getElementById('task-tier').value='spike';
+ document.getElementById('task-parent').value=b.dataset.parent||'';
+ if(presetWrap)presetWrap.hidden=false;
+ syncPresetActive('todo');
+ document.getElementById('task-assignee').value='';
+ document.getElementById('task-content').value='';
+ resetDelivs([]);
+ document.getElementById('task-note').value='';
+ document.getElementById('task-note-wrap').hidden=true;
+ document.getElementById('task-archive-btn').hidden=true;
+ document.getElementById('task-err').textContent='';
+ setColSelect(b.dataset.unit||'misc');
  dlgTask.showModal();}));
 formTask?.addEventListener('submit',async e=>{
  e.preventDefault();
