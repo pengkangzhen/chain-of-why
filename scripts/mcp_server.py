@@ -136,6 +136,7 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": list(core.TIERS),
                     "description": "Lifecycle tier: spike (default, exploratory) | rfc | adr (requires user_approved=true) | archived.",
                 },
+                "parent": {"type": "string", "description": "Optional parent task ID when forking a subtask (e.g. T-20261230-2)."},
                 "status": {
                     "type": "string",
                     "enum": list(core.STATUSES),
@@ -216,6 +217,7 @@ TOOLS: list[dict[str, Any]] = [
                 "why": {"type": "string"},
                 "title": {"type": "string"},
                 "unit": {"type": "string"},
+                "parent": {"type": "string"},
                 "tier": {"type": "string", "enum": list(core.TIERS)},
                 "content": {"type": "string"},
                 "deliverables": _DELIVERABLES_SCHEMA,
@@ -292,6 +294,7 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         body = {
             "title": args.get("title"),
             "unit": args.get("unit"),
+            "parent": args.get("parent") or "",
             "tier": args.get("tier") or core.DEFAULT_TIER,
             "status": args.get("status") or "todo",
             "content": args.get("content") or "",
@@ -338,7 +341,7 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         payload_fields = (
             "text", "kind", "evidence", "option_id", "effect", "cost", "ref",
             "chosen", "rationale", "paper_line", "system_line", "supersedes",
-            "to", "why", "title", "unit", "tier", "content", "deliverables",
+            "to", "why", "title", "unit", "parent", "tier", "content", "deliverables",
         )
         payload = {k: args[k] for k in payload_fields if k in args and args[k] is not None}
         return core.log_task_event(

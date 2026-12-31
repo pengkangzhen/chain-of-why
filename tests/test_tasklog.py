@@ -834,3 +834,113 @@ def test_antigravity_hooks_and_doctor(tmp_path, capsys):
     doc_out = capsys.readouterr().out
     assert "hooks wired: Antigravity" in doc_out
 
+
+def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
+    repo = tmp_path / "proj"
+    (repo / "docs" / "1-risk" / "methodology").mkdir(parents=True)
+    (repo / "docs" / "1-risk" / "spikes").mkdir(parents=True)
+    root = repo / ".whylog"
+
+    # 1. Create parent ADR task (by human)
+    mod.main(["--root", str(root), "add", "task",
+              "--title", "物理层国家风险量化", "--unit", "1-risk",
+              "--tier", "adr", "--by", "human",
+              "--deliverable", "主文档|docs/1-risk/methodology/00-mainline.md"])
+    pid = mod.resolve_task_ref(root, "@last")
+
+    # Unknown parent rejected on CLI add task
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--root", str(root), "add", "task",
+                  "--title", "坏父卡", "--unit", "1-risk", "--parent", "T-99999999-9"])
+    assert "invalid --parent" in str(exc.value)
+
+    # 2. Fork a spike child task via --parent
+    mod.main(["--root", str(root), "add", "task",
+              "--title", "货流层冲击探索", "--unit", "1-risk",
+              "--tier", "spike", "--parent", pid,
+              "--deliverable", "共享冲突文件|docs/1-risk/methodology/00-mainline.md"])
+    cid = mod.resolve_task_ref(root, "@last")
+
+    # Self-parent rejected on CLI add update
+    with pytest.raises(SystemExit) as exc:
+        mod.main(["--root", str(root), "add", "update", "--task", cid, "--parent", cid])
+    assert "invalid --parent" in str(exc.value)
+
+    # 3. Doctor detects cross-tier deliverable sharing (adr + spike on same file)
+    capsys.readouterr()
+    mod.run_doctor(root, repo)
+    doc_out = capsys.readouterr().out
+    assert "cross-tier deliverable sharing" in doc_out
+    assert "docs/1-risk/methodology/00-mainline.md" in doc_out
+
+    # 4. Split child deliverable to spikes/ -> doctor reports isolation clean
+    mod.main(["--root", str(root), "add", "update", "--task", cid,
+              "--deliverable", "货流层草案|docs/1-risk/spikes/trade-policy.md"])
+    capsys.readouterr()
+    mod.run_doctor(root, repo)
+    doc_out = capsys.readouterr().out
+    assert "cross-tier deliverable sharing" not in doc_out
+    assert "deliverable isolation: no local file shared across adr/rfc/spike tiers" in doc_out
+
+    # 5. Verify board HTML, task detail HTML, and DELIVERY_STATUS.md lineage markers
+    tasks = mod.build_tasks(mod.load_events(root))
+    summary = mod.task_summary_dict(tasks[pid], tasks, [("1-risk", "风险量化")])
+    assert len(summary["children"]) == 1 and summary["children"][0]["id"] == cid
+
+    idx_html = mod.index_page(tasks, [("1-risk", "风险量化")])
+    assert f"↳ {pid}" in idx_html
+    assert "⎇ 衍生 1" in idx_html
+    assert 'id="task-parent"' in idx_html
+
+    parent_html = mod.task_page(tasks[pid], tasks, stages=[("1-risk", "风险量化")])
+    assert "<h2>衍生子任务（1）</h2>" in parent_html
+    assert f'href="{cid}.html"' in parent_html and "货流层冲击探索" in parent_html
+
+    delivery_md = (repo / "docs" / "DELIVERY_STATUS.md").read_text(encoding="utf-8")
+    assert f"`↳ {pid}`" in delivery_md
+
+    # 6. Clearing parent via --parent "" works
+    mod.main(["--root", str(root), "add", "update", "--task", cid, "--parent", ""])
+    assert mod.build_tasks(mod.load_events(root))[cid]["parent"] is None
+
+
+def test_server_api_parent_lineage_validation(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+
+    root = tmp_path / "proj" / ".whylog"
+    root.mkdir(parents=True)
+    srv = mod.create_server(root, "127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def post(path, payload):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        pid = post("/api/tasks", {"title": "父任务", "unit": "1-risk", "tier": "adr"})["id"]
+        cid = post("/api/tasks", {"title": "子探索", "unit": "1-risk", "tier": "spike", "parent": pid})["id"]
+        tasks = mod.build_tasks(mod.load_events(root))
+        assert tasks[cid]["parent"] == pid
+
+        # reject self-parent via HTTP API
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            post(f"/api/tasks/{cid}/update", {"parent": cid})
+        assert exc.value.code == 400
+
+        # clear parent via HTTP API
+        post(f"/api/tasks/{cid}/update", {"parent": ""})
+        assert mod.build_tasks(mod.load_events(root))[cid]["parent"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

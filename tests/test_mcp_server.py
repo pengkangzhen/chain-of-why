@@ -183,6 +183,30 @@ def test_mcp_full_task_lifecycle(tmp_path):
     })
     assert not err and approved["task"]["status"] == "done"
 
+    # fork child spike task from parent tid via MCP
+    err, forked = _call_tool(mcp, "why_create_task", {
+        "title": "衍生探索子课题",
+        "unit": "0-data",
+        "tier": "spike",
+        "parent": tid,
+        "project_dir": proj,
+    })
+    assert not err and forked["task"]["parent"] == tid
+    cid = forked["id"]
+
+    err, parent_detail = _call_tool(mcp, "why_get_task", {"task_id": tid, "project_dir": proj})
+    assert not err and len(parent_detail["task"]["children"]) == 1
+    assert parent_detail["task"]["children"][0]["id"] == cid
+
+    # clear parent via why_log_event(update)
+    err, unlinked = _call_tool(mcp, "why_log_event", {
+        "task_id": cid,
+        "event_type": "update",
+        "parent": "",
+        "project_dir": proj,
+    })
+    assert not err and unlinked["task"]["parent"] is None
+
 
 def test_mcp_stdio_subprocess_roundtrip(tmp_path):
     whylog = tmp_path / ".whylog"

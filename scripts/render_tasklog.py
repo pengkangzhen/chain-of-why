@@ -177,7 +177,7 @@ KIND_ZH = {"survey": "调研", "cause": "原因", "trial": "实证"}
 # event type -> (required payload keys, optional payload keys); meta keys: ts/by/task/type
 SCHEMA = {
     "task.new": (["title", "unit"], ["parent", "purpose", "input", "action", "output", "tier", "content", "deliverables", "assignee"]),
-    "task.update": ([], ["title", "unit", "tier", "purpose", "content", "deliverables", "assignee"]),
+    "task.update": ([], ["title", "unit", "parent", "tier", "purpose", "content", "deliverables", "assignee"]),
     "obs": (["text"], ["evidence"]),
     "finding": (["text"], ["evidence", "kind"]),
     "option": (["option_id", "text"], ["effect", "cost", "ref"]),
@@ -221,8 +221,8 @@ def append_event(root: Path, ev: dict) -> None:
         raise SystemExit(f"[why] {ev['type']}: missing required {missing}")
     if ev["type"] == "task.update" and not any(
             k in ev and ev[k] is not None
-            for k in ("title", "unit", "tier", "purpose", "content", "deliverables", "assignee")):
-        raise SystemExit("[why] task.update: requires at least one of title/unit/tier/purpose/content/deliverables/assignee")
+            for k in ("title", "unit", "parent", "tier", "purpose", "content", "deliverables", "assignee")):
+        raise SystemExit("[why] task.update: requires at least one of title/unit/parent/tier/purpose/content/deliverables/assignee")
     if "tier" in ev and ev["tier"] is not None:
         if str(ev["tier"]) not in TIERS:
             raise SystemExit(f"[why] invalid tier {ev['tier']!r} (allowed: {', '.join(TIERS)})")
@@ -302,6 +302,8 @@ def build_tasks(events: list[dict]) -> dict[str, dict]:
                 task["title"] = ev["title"]
             if "unit" in ev and ev["unit"] is not None:
                 task["unit"] = ev["unit"]
+            if "parent" in ev and ev["parent"] is not None:
+                task["parent"] = str(ev["parent"]).strip() or None
             if ev.get("tier") in TIERS:
                 task["tier"] = ev["tier"]
             if "assignee" in ev and ev["assignee"] is not None:
@@ -369,6 +371,12 @@ def task_summary_dict(task: dict, tasks: dict, stages: list, *, include_events: 
         "ts0": task["ts0"],
         "ts1": task["ts1"],
         "parent": task.get("parent"),
+        "children": [
+            {"id": sub["id"], "title": sub["title"],
+             "tier": sub.get("tier") or DEFAULT_TIER, "status": sub["status"]}
+            for sub in sorted(tasks.values(), key=lambda x: (x["ts1"], x["id"]), reverse=True)
+            if sub.get("parent") == tid
+        ],
         "event_count": len([e for e in task["events"] if e["type"] not in ("task.new", "task.update")]),
     }
     if include_events:
@@ -616,12 +624,16 @@ def log_task_event(
         for k in PAYLOAD_KEYS[ev_type]:
             if k in payload and payload[k] is not None:
                 v = payload[k]
-                if v != "" or (ev_type == "update" and k in ("unit", "purpose", "content", "assignee")):
+                if v != "" or (ev_type == "update" and k in ("unit", "parent", "purpose", "content", "assignee")):
                     ev[k] = v
         if ev_type == "update" and "deliverables" in payload and payload["deliverables"] is not None:
             if not isinstance(payload["deliverables"], list):
                 raise ValueError("deliverables 必须是列表")
             ev["deliverables"] = [_parse_deliverable(d) for d in payload["deliverables"]]
+        if ev_type == "update" and "parent" in ev:
+            p_val = str(ev["parent"]).strip()
+            if p_val and (p_val == resolved or p_val not in known):
+                raise ValueError(f"非法父任务：{p_val}（必须为已存在的其他任务 ID）")
         if ev_type == "link" and ev.get("to") not in known:
             raise ValueError(f"link target {ev.get('to')} does not exist")
         if ev_type == "decision":
@@ -745,6 +757,8 @@ box-shadow:0 1px 2px rgba(15,23,42,.04);transition:border-color .15s,box-shadow 
 background:#f3f4f6;color:#4b5563;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .kc-pill.is-mod{background:#eef2ff;color:#3730a3;font-weight:600}
 .kc-pill.is-inb{background:#ccfbf1;color:#0f766e;font-weight:600}
+.kc-pill.is-parent{background:#f8fafc;color:#475569;border:1px solid #e2e8f0}
+.kc-pill.is-fork{background:#fefce8;color:#854d0e;border:1px solid #fef08a;font-weight:600}
 .kc-sum{margin:8px 0 0;font-size:12.5px;line-height:1.55;color:#374151;
 display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;white-space:pre-line}
 .kc-sum.is-empty{color:#9ca3af;font-style:italic}
@@ -1012,7 +1026,11 @@ def kanban_board(tasks: dict, stages: list) -> str:
     cols = board_columns(tasks, stages)
 
     inbound: dict[str, int] = {}
+    children_count: dict[str, int] = {}
     for t in tasks.values():
+        p = t.get("parent")
+        if p and p in tasks and p != t["id"]:
+            children_count[p] = children_count.get(p, 0) + 1
         for e in t["events"]:
             if e["type"] == "link" and e.get("to") in tasks and e["to"] != t["id"]:
                 inbound[e["to"]] = inbound.get(e["to"], 0) + 1
@@ -1025,6 +1043,8 @@ def kanban_board(tasks: dict, stages: list) -> str:
             tier = t.get("tier") or DEFAULT_TIER
             sub = _sub_unit(t["unit"], col["key"])
             inb = inbound.get(tid, 0)
+            fork_n = children_count.get(tid, 0)
+            par_id = (t.get("parent") or "").strip()
             assignee = (t.get("assignee") or "").strip()
             pills = [
                 f'<span class="tier-pill tier-{tier}" title="生命周期">{esc(TIER_SHORT_ZH.get(tier, tier))}</span>',
@@ -1035,6 +1055,11 @@ def kanban_board(tasks: dict, stages: list) -> str:
                 pills.append(f'<span class="kc-pill is-assignee" title="认领者">@{esc(assignee)}</span>')
             if sub:
                 pills.append(f'<span class="kc-pill" title="{esc(t["unit"])}">{esc(sub)}</span>')
+            if par_id:
+                par_title = tasks[par_id]["title"] if par_id in tasks else par_id
+                pills.append(f'<span class="kc-pill is-parent" title="派生自：{esc(par_title)}">↳ {esc(par_id)}</span>')
+            if fork_n:
+                pills.append(f'<span class="kc-pill is-fork" title="点击标题查看衍生子任务">⎇ 衍生 {fork_n}</span>')
             if inb:
                 pills.append(f'<span class="kc-pill is-inb" title="被其他任务衔接">↩{inb}</span>')
 
@@ -1079,7 +1104,7 @@ def kanban_board(tasks: dict, stages: list) -> str:
                 f'data-col-kind="{col["kind"]}" data-col-key="{esc(col["key"])}" '
                 f'data-has-deliv="{1 if delivs else 0}" '
                 f'data-title="{esc(t["title"])}" data-unit="{esc(t["unit"])}" '
-                f'data-purpose="{esc(pur)}" '
+                f'data-parent="{esc(par_id)}" data-purpose="{esc(pur)}" '
                 f'data-content="{esc(t.get("content") or "")}" '
                 f'data-deliverables="{esc(delivs_json)}" draggable="true">'
                 f'<div class="kc-top">'
@@ -1189,6 +1214,7 @@ def _edit_dialogs_html(stages: list) -> str:
         f'<label class="kb-field">所属模块<select id="task-col">{"".join(opts)}</select></label>'
         f'<label class="kb-field">生命周期（tier）<select id="task-tier">{tier_opts}</select></label>'
         f'<label class="kb-field">状态<select id="task-status">{st_opts}</select></label>'
+        '<label class="kb-field">父任务 ID（可选，用于记录裂变派生来源）<input id="task-parent" maxlength="40" placeholder="留空表示独立任务，如 T-20261230-2"></label>'
         '<label class="kb-field">认领者（可选）<input id="task-assignee" maxlength="40" placeholder="留空表示待认领，如 human / antigravity"></label>'
         '<label class="kb-field">内容<textarea id="task-content" placeholder="任务内容、关键进展或结论（留空时自动从推理链提炼）"></textarea></label>'
         '<div class="kb-field"><span>交付物链接（图表 HTML / PDF / PNG / Wiki 等）</span>'
@@ -1375,6 +1401,7 @@ document.querySelectorAll('.js-add-card').forEach(b=>b.addEventListener('click',
  const defSt=(col.dataset.kind==='status')?(col.dataset.st||'todo'):'todo';
  document.getElementById('task-status').value=defSt;
  document.getElementById('task-tier').value='spike';
+ document.getElementById('task-parent').value='';
  if(presetWrap)presetWrap.hidden=false;
  syncPresetActive(defSt);
  document.getElementById('task-assignee').value='';
@@ -1393,6 +1420,7 @@ document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click'
  document.getElementById('task-title').value=c.dataset.title;
  document.getElementById('task-status').value=c.dataset.st;
  document.getElementById('task-tier').value=c.dataset.tier||'spike';
+ document.getElementById('task-parent').value=c.dataset.parent||'';
  if(presetWrap)presetWrap.hidden=true;
  document.getElementById('task-assignee').value=c.dataset.assignee||'';
  document.getElementById('task-content').value=c.dataset.content||'';
@@ -1410,15 +1438,16 @@ formTask?.addEventListener('submit',async e=>{
   const unit=document.getElementById('task-col').value;
   const title=document.getElementById('task-title').value.trim();
   const tier=document.getElementById('task-tier').value;
+  const parent=document.getElementById('task-parent').value.trim();
   const status=document.getElementById('task-status').value;
   const assignee=document.getElementById('task-assignee').value.trim();
   const content=document.getElementById('task-content').value.trim();
   const deliverables=collectDelivs();
   const note=document.getElementById('task-note').value.trim();
   if(taskMode==='add'){
-   await api('/api/tasks',{title,unit,tier,status,assignee,content,deliverables});
+   await api('/api/tasks',{title,unit,tier,parent,status,assignee,content,deliverables});
   }else{
-   const body={title,unit,tier,status,assignee,content,deliverables};
+   const body={title,unit,tier,parent,status,assignee,content,deliverables};
    if(note)body.note=note;
    await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',body);
   }
@@ -1537,6 +1566,25 @@ def task_page(task: dict, tasks: dict, stages: list | None = None) -> str:
     if delivs:
         d_links = "".join(_deliverable_link_html(d) for d in delivs)
         parts.append(f'<h2>交付物链接</h2><div class="card"><div class="deliv-list">{d_links}</div></div>')
+
+    children = sorted(
+        [sub for sub in tasks.values() if sub.get("parent") == tid],
+        key=lambda x: (x["ts1"], x["id"]),
+        reverse=True,
+    )
+    if children:
+        c_rows = []
+        for sub in children:
+            sub_tr = sub.get("tier") or DEFAULT_TIER
+            sub_st = sub["status"]
+            c_rows.append(
+                f'<div class="ev">'
+                f'<span class="tier-pill tier-{sub_tr}">{esc(TIER_SHORT_ZH.get(sub_tr, sub_tr))}</span> '
+                f'<span class="chip c-{sub_st}">{esc(STATUS_ZH.get(sub_st, sub_st))}</span> '
+                f'<a href="{esc(sub["id"])}.html"><b>{esc(sub["title"])}</b></a> '
+                f'<span class="meta">{esc(sub["id"])} · {esc(sub["unit"])}</span></div>'
+            )
+        parts.append(f'<h2>衍生子任务（{len(children)}）</h2><div class="card">{"".join(c_rows)}</div>')
 
     parts.append('<h2>契约</h2><div class="grid">' + "".join(
         f'<div class="card"><div class="meta">{zh}</div><div>{esc(task["contract"].get(k) or "—")}</div></div>'
@@ -1771,7 +1819,7 @@ def event_preview(e: dict) -> str:
         return f'→ {e.get("to", "")} · {e.get("why", "")}'
     if e["type"] == "task.update":
         parts = []
-        for k in ("title", "unit", "tier", "assignee", "purpose", "content"):
+        for k in ("title", "unit", "parent", "tier", "assignee", "purpose", "content"):
             if k in e and e[k] is not None:
                 parts.append(f"{k}={e[k]}")
         if "deliverables" in e and e["deliverables"] is not None:
@@ -1965,6 +2013,8 @@ def render_delivery_status_md(tasks: dict, stages: list) -> str:
         for t in grp:
             mod = _module_label(t, stages).replace("|", "\\|")
             title = t["title"].replace("|", "\\|")
+            if t.get("parent"):
+                title += f" `↳ {t['parent']}`"
             st = STATUS_ZH.get(t["status"], t["status"])
             delivs = _fmt_md_delivs(_effective_deliverables(t))
             lines.append(f"| `{t['id']}` | {mod} | {title} | {st} | {delivs} |")
@@ -2032,6 +2082,7 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     with_task(s)
     s.add_argument("--title")
     s.add_argument("--unit")
+    s.add_argument("--parent", help="父任务 ID（留空字符串清除）")
     s.add_argument("--purpose")
     s.add_argument("--content")
     s.add_argument("--assignee")
@@ -2105,7 +2156,7 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     with_by(s)
 
 PAYLOAD_KEYS = {
-    "update": ("title", "unit", "tier", "assignee", "purpose", "content"),
+    "update": ("title", "unit", "parent", "tier", "assignee", "purpose", "content"),
     "obs": ("text", "evidence"),
     "finding": ("text", "evidence", "kind"),
     "option": ("option_id", "text", "effect", "cost", "ref"),
@@ -2136,6 +2187,8 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
             v = getattr(args, k, None)
             if v:
                 ev[k] = v
+        if ev.get("parent") and ev["parent"] not in known:
+            raise SystemExit(f"[why] invalid --parent {ev['parent']!r} (unknown task id)")
         raw_delivs = getattr(args, "deliverables", None)
         if raw_delivs:
             ev["deliverables"] = [_parse_deliverable(d) for d in raw_delivs]
@@ -2147,9 +2200,12 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
         ev = {"ts": ts, "by": args.by, "task": task_id, "type": ev_type}
         for k in PAYLOAD_KEYS[args.etype]:
             v = getattr(args, k, None)
-            if v is not None and (v != "" or (args.etype == "update" and k in ("unit", "purpose", "content", "assignee"))
+            if v is not None and (v != "" or (args.etype == "update" and k in ("unit", "parent", "purpose", "content", "assignee"))
                                   or (args.etype == "status" and k == "assignee")):
                 ev[k] = v
+        if args.etype == "update" and "parent" in ev and ev["parent"]:
+            if ev["parent"] == task_id or ev["parent"] not in known:
+                raise SystemExit(f"[why] invalid --parent {ev['parent']!r} (must be another existing task id)")
         if args.etype == "update":
             if getattr(args, "clear_deliverables", False):
                 ev["deliverables"] = []
@@ -2398,16 +2454,23 @@ def _api_create_task(root: Path, body: dict) -> str:
     if tier == "adr" and by != "human" and not user_approved:
         raise ValueError("晋升权在用户：agent 直接创建 tier=adr 须 user_approved=True；请默认用 tier=spike 或 tier=rfc")
     assignee = str(body.get("assignee") or "").strip()
+    parent = str(body.get("parent") or "").strip()
     purpose = str(body.get("purpose") or "").strip()
     content = str(body.get("content") or "").strip()
     delivs = [_parse_deliverable(d) for d in (body.get("deliverables") or [])]
     lock = _acquire_add_lock(root)
     try:
+        if parent:
+            known = {e["task"] for e in load_events(root) if e["type"] == "task.new"}
+            if parent not in known:
+                raise ValueError(f"未知父任务：{parent}")
         ts = now_ts()
         task_id = next_task_id(root, ts)
         ev = {"ts": ts, "by": by,
               "task": task_id, "type": "task.new",
               "title": title, "unit": unit, "tier": tier}
+        if parent:
+            ev["parent"] = parent
         if assignee:
             ev["assignee"] = assignee
         if purpose:
@@ -2446,6 +2509,12 @@ def _api_update_task(root: Path, task_id: str, body: dict) -> None:
             u = str(body["unit"]).strip()
             if u != task["unit"]:
                 upd["unit"] = u
+        if "parent" in body and body["parent"] is not None:
+            par = str(body["parent"]).strip()
+            if par and (par == task_id or par not in tasks):
+                raise ValueError(f"非法父任务：{par}（必须为已存在的其他任务 ID）")
+            if par != (task.get("parent") or ""):
+                upd["parent"] = par
         if "tier" in body and body["tier"] is not None:
             tr = _norm_tier(body["tier"])
             if tr != (task.get("tier") or DEFAULT_TIER):
@@ -2894,6 +2963,7 @@ def run_doctor(root: Path, repo_root: Path) -> None:
         except SystemExit:
             tasks = {}
         mismatches: list[str] = []
+        file_tiers: dict[str, dict[str, list[str]]] = {}
         for tid, t in tasks.items():
             tr = t.get("tier") or DEFAULT_TIER
             for d in _effective_deliverables(t):
@@ -2905,11 +2975,24 @@ def run_doctor(root: Path, repo_root: Path) -> None:
                     mismatches.append(f"{tid} (tier=adr) links non-delivery path {url}")
                 elif tr in ("spike", "rfc") and "/archive/" in norm:
                     mismatches.append(f"{tid} (tier={tr}) links archived path {url}")
+                if tr in ("adr", "rfc", "spike"):
+                    file_tiers.setdefault(norm.lstrip("/"), {}).setdefault(tr, []).append(tid)
         if mismatches:
             for msg in mismatches[:8]:
                 warn(f"tier/path mismatch: {msg}")
         else:
             ok("tier/path consistency: no adr->spikes/rfc/archive mismatches")
+
+        cross_tier = [
+            (fp, tm) for fp, tm in sorted(file_tiers.items())
+            if len(tm) > 1
+        ]
+        if cross_tier:
+            for fp, tm in cross_tier[:8]:
+                desc = ", ".join(f"{k}:{','.join(v)}" for k, v in sorted(tm.items()))
+                warn(f"cross-tier deliverable sharing: {fp} ({desc}) -- split file by lifecycle tier")
+        else:
+            ok("deliverable isolation: no local file shared across adr/rfc/spike tiers")
 
     print(f"[why] doctor: {'FAIL' if fails else 'PASS'}" + (f" ({fails} failing)" if fails else ""))
     if fails:
