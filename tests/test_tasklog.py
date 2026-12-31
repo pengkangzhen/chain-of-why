@@ -576,10 +576,16 @@ def test_tier_promotion_gate_projection_and_doctor(tmp_path, capsys):
               "--deliverable", "探索稿|docs/1-risk/spikes/demo.md"])
     assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "adr"
 
-    # Automatic read-only projection written to docs/DELIVERY_STATUS.md
-    proj_md = (repo / "docs" / "DELIVERY_STATUS.md").read_text(encoding="utf-8")
-    assert "AUTO-GENERATED" in proj_md
-    assert "探索新源" in proj_md and "docs/1-risk/spikes/demo.md" in proj_md
+    # Automatic consolidated JSON snapshot written to .whylog/tasks.json (no Markdown projection)
+    snap_path = root / "tasks.json"
+    assert snap_path.exists()
+    assert not (repo / "docs" / "DELIVERY_STATUS.md").exists()
+    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert snap["schema_version"] == 1
+    assert snap["counts"]["by_tier"]["adr"] == 1
+    assert snap["tasks"][0]["id"] == tid
+    assert snap["tasks"][0]["tier"] == "adr"
+    assert snap["tasks"][0]["deliverables"][0]["url"] == "docs/1-risk/spikes/demo.md"
 
     # delivery CLI outputs grouped tiers
     capsys.readouterr()
@@ -587,10 +593,11 @@ def test_tier_promotion_gate_projection_and_doctor(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "ADR · 已定案 (1)" in out and "探索新源" in out
 
-    # doctor warns when an adr card links to a spikes/ path
+    # doctor verifies structured snapshot and warns when an adr card links to a spikes/ path
     capsys.readouterr()
     mod.run_doctor(root, repo)
     doc_out = capsys.readouterr().out
+    assert "structured snapshot: tasks.json up to date" in doc_out
     assert "tier/path mismatch" in doc_out and "docs/1-risk/spikes/demo.md" in doc_out
 
 
@@ -912,8 +919,11 @@ def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
     assert "<h2>衍生子任务（1）</h2>" in parent_html
     assert f'href="{cid}.html"' in parent_html and "货流层冲击探索" in parent_html
 
-    delivery_md = (repo / "docs" / "DELIVERY_STATUS.md").read_text(encoding="utf-8")
-    assert f"`↳ {pid}`" in delivery_md
+    snap = json.loads((root / "tasks.json").read_text(encoding="utf-8"))
+    by_id = {item["id"]: item for item in snap["tasks"]}
+    assert by_id[cid]["parent"] == pid
+    assert [sub["id"] for sub in by_id[pid]["children"]] == [cid_cross, cid]
+    assert not (repo / "docs" / "DELIVERY_STATUS.md").exists()
 
     # 6. Clearing parent via --parent "" works
     mod.main(["--root", str(root), "add", "update", "--task", cid, "--parent", ""])

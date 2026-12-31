@@ -2116,82 +2116,102 @@ def _repo_for(root: Path) -> Path:
     return parent
 
 
-def delivery_status_file(repo: Path) -> Path:
-    return repo / "docs" / "DELIVERY_STATUS.md"
+def tasks_snapshot_file(root: Path) -> Path:
+    return root / "tasks.json"
 
 
-def _fmt_md_delivs(delivs: list[dict[str, str]]) -> str:
-    if not delivs:
-        return "—"
-    parts = []
-    for d in delivs:
-        lbl = d["label"].replace("|", "\\|")
-        url = d["url"].replace("|", "\\|")
-        if url.startswith(("http://", "https://")):
-            parts.append(f"[{lbl}]({url})")
-        else:
-            parts.append(f"`{url}`")
-    return " · ".join(parts)
-
-
-def render_delivery_status_md(tasks: dict, stages: list) -> str:
-    """Render read-only Markdown delivery boundary projection from .whylog/chain.jsonl."""
-    by_tier: dict[str, list[dict]] = {k: [] for k in TIERS}
+def render_tasks_snapshot_json(tasks: dict, stages: list) -> str:
+    """Render deterministic consolidated JSON snapshot (.whylog/tasks.json)
+    for programs and AI agents from .whylog/chain.jsonl."""
+    tier_rank = {k: i for i, k in enumerate(TIERS)}
+    children_map: dict[str, list[dict]] = {}
     for t in tasks.values():
-        tr = t.get("tier") or DEFAULT_TIER
-        by_tier.setdefault(tr, []).append(t)
-    for grp in by_tier.values():
+        par = t.get("parent")
+        if par and par in tasks and par != t["id"]:
+            children_map.setdefault(par, []).append(t)
+    for kids in children_map.values():
+        kids.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
+
+    ordered = sorted(
+        tasks.values(),
+        key=lambda t: (tier_rank.get(t.get("tier") or DEFAULT_TIER, len(TIERS)),),
+    )
+    # Deterministic secondary sort: newest ts1 / id first within each tier
+    by_tier_list: list[dict] = []
+    for k in TIERS:
+        grp = [t for t in ordered if (t.get("tier") or DEFAULT_TIER) == k]
         grp.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
+        by_tier_list.extend(grp)
 
-    lines: list[str] = [
-        "<!-- AUTO-GENERATED from .whylog/chain.jsonl by scripts/render_tasklog.py -- DO NOT HAND-EDIT -->",
-        "# 项目交付状态与边界总表（自动投影）",
-        "",
-        "> **单一写入源**：`.whylog/chain.jsonl`（由 `scripts/render_tasklog.py render` 自动生成，禁止手工修改）。",
-        "> **AI 助手与对外汇报阅读纪律**：",
-        "> - **`adr`（已定案 / 正式采纳）**：已锁定进入交付与上线主线，**可默认纳入业务汇报与模型/I/O 清单**；",
-        "> - **`rfc`（待评审提案）**：方案已设计、待业务或架构拍板，仅在“待决策项”中单列；",
-        "> - **`spike`（内部探索）**：技术摸底或未采纳原型，**严禁混入面向业务的正式交付清单**；",
-        "> - **`archived`（已退役）**：历史已退役方案或已被主干吸收的过程记录，仅作追溯。",
-        "",
-        f"**总览**：`adr` {len(by_tier['adr'])} 项 · `rfc` {len(by_tier['rfc'])} 项 · "
-        f"`spike` {len(by_tier['spike'])} 项 · `archived` {len(by_tier['archived'])} 项",
-        "",
-    ]
+    items: list[dict] = []
+    for t in by_tier_list:
+        tid = t["id"]
+        tr = t.get("tier") or DEFAULT_TIER
+        decs = [e for e in t["events"] if e["type"] == "decision"]
+        superseded = {d.get("supersedes") for d in decs if d.get("supersedes")}
+        active_decs = []
+        for d in decs:
+            if d["ts"] in superseded:
+                continue
+            entry = {
+                "ts": d["ts"],
+                "chosen": d.get("chosen", ""),
+                "rationale": d.get("rationale", ""),
+            }
+            if d.get("paper_line"):
+                entry["paper_line"] = d["paper_line"]
+            if d.get("system_line"):
+                entry["system_line"] = d["system_line"]
+            active_decs.append(entry)
 
-    sections = [
-        ("adr", "## 1. 已定案 / 正式采纳（ADR · 正式交付面）", False),
-        ("rfc", "## 2. 待评审提案（RFC · 待拍板）", False),
-        ("spike", "## 3. 内部探索（Spike · 非业务交付面）", False),
-        ("archived", "## 4. 已退役与历史归档（Archived）", True),
-    ]
-    for key, heading, collapsible in sections:
-        grp = by_tier[key]
-        lines.append(heading)
-        lines.append("")
-        if not grp:
-            lines.append("_暂无任务_")
-            lines.append("")
-            continue
-        if collapsible:
-            lines.append(f"<details><summary>展开查看 {len(grp)} 项已退役 / 历史过程任务</summary>")
-            lines.append("")
-        lines.append("| 任务 ID | 模块 | 任务名称 | 执行状态 | 交付物 / 关联路径 |")
-        lines.append("|---|---|---|---|---|")
-        for t in grp:
-            mod = _module_label(t, stages).replace("|", "\\|")
-            title = t["title"].replace("|", "\\|")
-            if t.get("parent"):
-                title += f" `↳ {t['parent']}`"
-            st = STATUS_ZH.get(t["status"], t["status"])
-            delivs = _fmt_md_delivs(_effective_deliverables(t))
-            lines.append(f"| `{t['id']}` | {mod} | {title} | {st} | {delivs} |")
-        if collapsible:
-            lines.append("")
-            lines.append("</details>")
-        lines.append("")
+        items.append({
+            "id": tid,
+            "title": t["title"],
+            "tier": tr,
+            "status": t["status"],
+            "unit": t["unit"],
+            "module": _module_label(t, stages),
+            "assignee": (t.get("assignee") or "").strip(),
+            "parent": t.get("parent"),
+            "children": [
+                {
+                    "id": sub["id"],
+                    "title": sub["title"],
+                    "tier": sub.get("tier") or DEFAULT_TIER,
+                    "status": sub["status"],
+                }
+                for sub in children_map.get(tid, [])
+            ],
+            "content": _effective_content_text(t),
+            "deliverables": _effective_deliverables(t),
+            "decisions": active_decs,
+            "ts0": t["ts0"],
+            "ts1": t["ts1"],
+        })
 
-    return "\n".join(lines).rstrip() + "\n"
+    active_focus = [t for t in tasks.values() if (t.get("tier") or DEFAULT_TIER) in ("adr", "rfc")]
+    payload = {
+        "schema_version": 1,
+        "generated_from": "chain.jsonl",
+        "generated_at": max((t["ts1"] for t in tasks.values()), default=""),
+        "policy": {
+            "adr": "Formally adopted deliverables; safe to include in external business reports and model/IO inventories.",
+            "rfc": "Pending review proposals; list separately under pending decisions only.",
+            "spike": "Internal exploration or unadopted prototypes; never mix into formal business deliverables.",
+            "archived": "Retired schemes or absorbed historical records; traceability only.",
+        },
+        "counts": {
+            "total": len(tasks),
+            "by_tier": {k: sum(1 for t in tasks.values() if (t.get("tier") or DEFAULT_TIER) == k) for k in TIERS},
+            "by_status_active": {s: sum(1 for t in active_focus if t["status"] == s) for s in STATUSES},
+        },
+        "stages": [
+            {"key": str(r[0]), "label": str(r[1]), "question": str(r[2]) if len(r) > 2 else ""}
+            for r in stages
+        ],
+        "tasks": items,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def render_views(root: Path) -> list[Path]:
@@ -2209,10 +2229,9 @@ def render_views(root: Path) -> list[Path]:
     fp = view / "index.html"
     fp.write_text(index_page(tasks, stages, load_goal(repo)), encoding="utf-8")
     written.append(fp)
-    if (repo / "docs").is_dir():
-        dfp = delivery_status_file(repo)
-        dfp.write_text(render_delivery_status_md(tasks, stages), encoding="utf-8")
-        written.append(dfp)
+    sfp = tasks_snapshot_file(root)
+    sfp.write_text(render_tasks_snapshot_json(tasks, stages), encoding="utf-8")
+    written.append(sfp)
     return written
 
 # ---------------------------------------------------------------- CLI
@@ -2914,7 +2933,7 @@ def _brief_summary_text(root: Path, repo: Path) -> str:
             todo_hint = f"待认领 {len(todos)} 项，" if todos else ""
             lines.append(f"[why] 未结任务（{todo_hint}共 {len(open_tasks)} 项未完成；"
                          f"生命周期分布：adr {adr_cnt} / rfc {rfc_cnt} / spike {spike_cnt}；"
-                         "正式交付边界见 docs/DELIVERY_STATUS.md——仅 adr 可纳入对外业务汇报，spike 严禁混入）")
+                         "正式交付边界见 .whylog/tasks.json——仅 adr 可纳入对外业务汇报，spike 严禁混入）")
             if todos:
                 shown = sorted(todos, key=lambda x: x["ts1"], reverse=True)[:3]
                 shown += [t for t in sorted(open_tasks, key=lambda x: x["ts1"], reverse=True)
@@ -3115,15 +3134,18 @@ def run_doctor(root: Path, repo_root: Path) -> None:
     else:
         warn("no inner git repo in store -- optional local backup off")
 
-    # Delivery projection & tier-vs-path consistency checks
-    if (repo_root / "docs").is_dir():
-        dfp = delivery_status_file(repo_root)
-        if not dfp.exists():
-            warn(f"{dfp.relative_to(repo_root)} missing -- run `render` to generate delivery projection")
-        elif cf.exists() and dfp.stat().st_mtime < cf.stat().st_mtime:
-            warn(f"{dfp.relative_to(repo_root)} older than chain.jsonl -- run `render`")
-        else:
-            ok(f"delivery projection: {dfp.relative_to(repo_root)} up to date")
+    # Structured JSON snapshot & tier-vs-path consistency checks
+    sfp = tasks_snapshot_file(root)
+    if not sfp.exists():
+        warn("tasks.json missing -- run `render` to generate structured snapshot")
+    elif cf.exists() and sfp.stat().st_mtime < cf.stat().st_mtime:
+        warn("tasks.json older than chain.jsonl -- run `render`")
+    else:
+        try:
+            snap = json.loads(sfp.read_text(encoding="utf-8"))
+            ok(f"structured snapshot: {sfp.name} up to date ({len(snap.get('tasks', []))} tasks)")
+        except json.JSONDecodeError as e:
+            fail(f"tasks.json invalid JSON ({e}) -- run `render` to regenerate")
 
     if cf.exists():
         try:
