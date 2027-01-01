@@ -40,14 +40,16 @@ def test_mcp_protocol_basics():
     })
     assert init["result"]["protocolVersion"] == "2025-03-26"
     assert "tools" in init["result"]["capabilities"]
+    assert "resources" in init["result"]["capabilities"]
     assert init["result"]["serverInfo"]["name"] == "chain-of-why"
 
     assert mcp.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     assert mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}
 
     tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-    names = {t["name"] for t in tools_resp["result"]["tools"]}
-    assert names == {
+    tools = tools_resp["result"]["tools"]
+    by_name = {t["name"]: t for t in tools}
+    assert set(by_name) == {
         "why_list_tasks",
         "why_get_task",
         "why_create_task",
@@ -56,7 +58,22 @@ def test_mcp_protocol_basics():
         "why_log_event",
         "why_submit_task",
         "why_approve_task",
+        "why_open_board",
+        "why_app_board_state",
+        "why_app_update_task",
+        "why_app_batch_update",
+        "why_app_create_task",
     }
+
+    open_board = by_name["why_open_board"]
+    assert open_board["_meta"]["ui"]["resourceUri"] == "ui://chain-of-why/board.html"
+    entrypoints = open_board["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+    ep_by_type = {ep["type"]: ep for ep in entrypoints}
+    assert ep_by_type["aux_pane"]["hideFloatingComposer"] is True
+    assert "global" in ep_by_type
+
+    for app_tool in ("why_app_board_state", "why_app_update_task", "why_app_batch_update", "why_app_create_task"):
+        assert by_name[app_tool]["_meta"]["ui"]["visibility"] == ["app"]
 
     unknown = mcp.handle_request({"jsonrpc": "2.0", "id": 4, "method": "nope/method"})
     assert unknown["error"]["code"] == -32601
@@ -220,6 +237,13 @@ def test_mcp_stdio_subprocess_roundtrip(tmp_path):
             "method": "tools/call",
             "params": {"name": "why_list_tasks", "arguments": {}},
         },
+        {"jsonrpc": "2.0", "id": 4, "method": "resources/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": {"uri": "ui://chain-of-why/board.html"},
+        },
         "not-valid-json",
     ]
     stdin_payload = "\n".join(
@@ -234,12 +258,14 @@ def test_mcp_stdio_subprocess_roundtrip(tmp_path):
         check=True,
     )
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    assert len(lines) == 4  # notification emits no response
+    assert len(lines) == 6  # notification emits no response
     parsed = [json.loads(ln) for ln in lines]
     assert parsed[0]["id"] == 1 and parsed[0]["result"]["serverInfo"]["name"] == "chain-of-why"
-    assert parsed[1]["id"] == 2 and len(parsed[1]["result"]["tools"]) == 8
+    assert parsed[1]["id"] == 2 and len(parsed[1]["result"]["tools"]) == 13
     assert parsed[2]["id"] == 3 and parsed[2]["result"]["isError"] is False
-    assert parsed[3]["error"]["code"] == -32700
+    assert parsed[3]["id"] == 4 and parsed[3]["result"]["resources"][0]["uri"] == "ui://chain-of-why/board.html"
+    assert parsed[4]["id"] == 5 and parsed[4]["result"]["contents"][0]["mimeType"] == "text/html;profile=mcp-app"
+    assert parsed[5]["error"]["code"] == -32700
 
 
 def test_antigravity_plugin_bundle_valid():
@@ -256,6 +282,8 @@ def test_antigravity_plugin_bundle_valid():
     skill_md = (PLUGIN_DIR / "skills" / "chain-of-why" / "SKILL.md").read_text(encoding="utf-8")
     assert skill_md.startswith("---\nname: chain-of-why\n")
     assert "why_claim_task" in skill_md and "why_submit_task" in skill_md
+    assert "why_open_board" in skill_md
+    assert "卡片粒度 = 本轮阶段任务" in skill_md
 
 
 def test_why_list_tasks_reports_drift_and_lag_counts(tmp_path):
@@ -283,4 +311,186 @@ def test_why_list_tasks_reports_drift_and_lag_counts(tmp_path):
     assert res["count"] == 2
     assert res["drifted_count"] == 1
     assert res["lagging_count"] == 1
+
+
+def test_mcp_app_resources_list_and_read(tmp_path, monkeypatch):
+    mcp = _load_mcp()
+    rlist = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
+    resources = rlist["result"]["resources"]
+    assert len(resources) == 1
+    assert resources[0]["uri"] == "ui://chain-of-why/board.html"
+    assert resources[0]["mimeType"] == "text/html;profile=mcp-app"
+
+    rread = mcp.handle_request({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "resources/read",
+        "params": {"uri": "ui://chain-of-why/board.html"},
+    })
+    content = rread["result"]["contents"][0]
+    assert content["mimeType"] == "text/html;profile=mcp-app"
+    assert 0 < len(content["text"].encode("utf-8")) < 1024 * 1024
+    assert "<script src=" not in content["text"]
+    assert "<link rel=" not in content["text"]
+
+    # Unknown resource returns -32002
+    missing = mcp.handle_request({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "resources/read",
+        "params": {"uri": "ui://chain-of-why/nope.html"},
+    })
+    assert missing["error"]["code"] == -32002
+
+    # WHYLOG_APP_HTML override
+    custom = tmp_path / "custom.html"
+    custom.write_text("<html><body>override</body></html>", encoding="utf-8")
+    monkeypatch.setenv("WHYLOG_APP_HTML", str(custom))
+    override = mcp.handle_request({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "resources/read",
+        "params": {"uri": "ui://chain-of-why/board.html"},
+    })
+    assert "override" in override["result"]["contents"][0]["text"]
+
+
+def test_mcp_app_board_and_batch_closeout(tmp_path):
+    mcp = _load_mcp()
+    proj = str(tmp_path / "sc_demo")
+
+    _, c1 = _call_tool(mcp, "why_create_task", {
+        "title": "一期术语对齐",
+        "unit": "0-data",
+        "status": "in_progress",
+        "project_dir": proj,
+    })
+    _, c2 = _call_tool(mcp, "why_create_task", {
+        "title": "一期班轮数据清洗",
+        "unit": "0-data",
+        "status": "pending_review",
+        "project_dir": proj,
+    })
+    t1, t2 = c1["id"], c2["id"]
+
+    # why_open_board returns full structuredContent + lean content text
+    resp = mcp.handle_request({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "why_open_board", "arguments": {"project_dir": proj}},
+    })
+    result = resp["result"]
+    assert result["isError"] is False
+    sc = result["structuredContent"]
+    assert sc["counts"]["in_progress"] == 1
+    assert sc["counts"]["pending_review"] == 1
+    assert len(sc["tasks"]) == 2
+    summary = json.loads(result["content"][0]["text"])
+    assert summary["open_count"] == 2
+    assert "counts" in summary
+
+    # Direct human UI single update
+    err, upd = _call_tool(mcp, "why_app_update_task", {
+        "task_id": t1,
+        "status": "pending_review",
+        "tier": "rfc",
+        "project_dir": proj,
+    })
+    assert not err and upd["ok"] and upd["updated_id"] == t1
+    t1_after = next(t for t in upd["board"]["tasks"] if t["id"] == t1)
+    assert t1_after["status"] == "pending_review" and t1_after["tier"] == "rfc"
+
+    # Direct human UI batch closeout to done + adr
+    err, batch = _call_tool(mcp, "why_app_batch_update", {
+        "task_ids": [t1, t2],
+        "status": "done",
+        "tier": "adr",
+        "note": "一期收口",
+        "project_dir": proj,
+    })
+    assert not err and batch["ok"] and set(batch["updated_ids"]) == {t1, t2}
+    assert batch["board"]["counts"]["done"] == 2
+    assert all(t["tier"] == "adr" for t in batch["board"]["tasks"])
+
+    # Create next-phase card linked to t1 from UI
+    err, next_card = _call_tool(mcp, "why_app_create_task", {
+        "title": "二期术语对齐：补充路由接口口径",
+        "unit": "0-data",
+        "parent": t1,
+        "status": "todo",
+        "tier": "spike",
+        "project_dir": proj,
+    })
+    assert not err and next_card["ok"]
+    created = next(t for t in next_card["board"]["tasks"] if t["id"] == next_card["id"])
+    assert created["parent"] == t1 and created["status"] == "todo"
+
+
+def test_batch_update_tasks_agent_gate(tmp_path):
+    mcp = _load_mcp()
+    whylog = tmp_path / ".whylog"
+    tid = mcp.core._api_create_task(whylog, {
+        "title": "待验收卡",
+        "unit": "0-data",
+        "status": "pending_review",
+    })
+
+    # Agent cannot batch-mark done without user_approved
+    try:
+        mcp.core.batch_update_tasks(whylog, [tid], status="done", by="antigravity")
+    except ValueError as e:
+        assert "验收权在用户" in str(e)
+    else:
+        raise AssertionError("expected ValueError for unapproved agent batch done")
+
+    # Agent cannot batch-promote to adr without user_approved
+    try:
+        mcp.core.batch_update_tasks(whylog, [tid], tier="adr", by="antigravity")
+    except ValueError as e:
+        assert "晋升权在用户" in str(e)
+    else:
+        raise AssertionError("expected ValueError for unapproved agent batch adr")
+
+    # Succeeds with user_approved=True
+    updated = mcp.core.batch_update_tasks(
+        whylog, [tid], status="done", tier="adr", by="antigravity", user_approved=True
+    )
+    assert updated == [tid]
+
+
+def test_project_registry_and_smart_fallback(tmp_path, monkeypatch):
+    reg_file = tmp_path / "projects.json"
+    monkeypatch.setenv("WHYLOG_REGISTRY", str(reg_file))
+    tool_repo = tmp_path / "tool_repo"
+    (tool_repo / ".git").mkdir(parents=True)
+    work_repo = tmp_path / "work_repo"
+    (work_repo / ".whylog").mkdir(parents=True)
+
+    mcp = _load_mcp()
+    tid = mcp.core._api_create_task(work_repo / ".whylog", {
+        "title": "一期术语对齐",
+        "unit": "0-data",
+        "status": "in_progress",
+    })
+
+    # Simulate MCP server spawned inside tool_repo (has .git, no .whylog)
+    monkeypatch.chdir(tool_repo)
+
+    # First explicit open registers work_repo as last_project
+    err, res1 = _call_tool(mcp, "why_open_board", {"project_dir": str(work_repo)})
+    assert not err
+    assert res1["project_dir"] == str(work_repo.resolve())
+
+    # Subsequent empty-arg open (e.g. side-pane '+' click) lands on work_repo
+    resp = mcp.handle_request({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {"name": "why_open_board", "arguments": {}},
+    })
+    sc = resp["result"]["structuredContent"]
+    assert sc["project_dir"] == str(work_repo.resolve())
+    assert [t["id"] for t in sc["tasks"]] == [tid]
+    assert any(kp["path"] == str(work_repo.resolve()) for kp in sc["known_projects"])
 

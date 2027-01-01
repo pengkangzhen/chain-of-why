@@ -22,6 +22,7 @@ description: >-
 | 查看未结进度 / 接下来做什么 | `why_list_tasks(include_done=false)` | `python3 scripts/render_tasklog.py ls --json` |
 | 查看待认领任务 | `why_list_tasks(status="todo", unassigned_only=true)` | `python3 scripts/render_tasklog.py ls --status todo --unassigned --json` |
 | 按层查交付边界 | `why_list_tasks(tier="adr")` | `python3 scripts/render_tasklog.py delivery --tier adr`（或读 `.whylog/tasks.json`） |
+| 打开交互看板 / 批量收口验收 | `why_open_board(status=..., tier=...)` | `python3 scripts/render_tasklog.py serve --open` |
 | 读取单卡详情 | `why_get_task(task_id=...)` | `python3 scripts/render_tasklog.py show <ID> --json` |
 | 新增 / 裂变任务 | `why_create_task(title=..., unit=..., tier="spike", parent=..., status="todo")` | `python3 scripts/render_tasklog.py add task --title "..." --unit "..." --tier spike --parent <ID> --state todo` |
 | 认领任务 | `why_claim_task(task_id=..., by="antigravity")` | `python3 scripts/render_tasklog.py claim <ID> --by antigravity` |
@@ -29,6 +30,8 @@ description: >-
 | 提交待验收 | `why_submit_task(task_id=..., content=..., deliverables=[...])` | `python3 scripts/render_tasklog.py submit <ID> --content "..." --deliverable "名称\|路径"` |
 | 释放 / 阻塞 | `why_unclaim_task(task_id=..., state="todo"\|"blocked", note=...)` | `python3 scripts/render_tasklog.py unclaim <ID> --state blocked --note "..."` |
 | 验收通过 | `why_approve_task(task_id=..., user_approved=true)` | `python3 scripts/render_tasklog.py approve <ID> --by antigravity --user-approved` |
+
+> **多工作区环境（必传 `project_dir`）**：调用任意 `why_*` MCP 工具（含 `why_open_board`）时，显式传入当前工作区根目录 `project_dir`（如当前项目绝对路径），避免复用其他工作区启动的 MCP 进程时落到错误的默认目录。
 
 ## 生命周期与防污染铁律
 
@@ -39,6 +42,11 @@ description: >-
    - 若对话中衍生出新思路、候选对比方案或未拍板构想，**禁止写入原 ADR 主文档**——必须物理拆到 `rfc/` 或 `spikes/`，并调用 `why_create_task(..., parent=<ADR_ID>, tier="rfc"|"spike")` 绑定父卡。
 4. **交付边界按需拉取**：凡涉及项目进展总结、模型/I/O 盘点或对外业务汇报，优先调用 `why_list_tasks(tier="adr")`（无 MCP 时回退 CLI `delivery --tier adr` 或 `.whylog/tasks.json`），**仅 `adr` 可纳入正式交付清单**；`rfc` 单列为待决策项；`spike` 与 `archived` 严禁混入。
 5. **漂移与滞后校准（防上下文腐烂）**：若 `why_list_tasks` / `why_get_task` 返回的卡片带有 `drift`（`modified_after_card` 文件比卡片新，或 `missing` 文件缺失）或 `lag`（相对项目最新活动明显滞后），**不得把卡片旧摘要直接当作当前事实**——应先核对关联文件或用 `git log --since=<ts1> -- <path>` 检查增量改动，并在回复中明确提示用户是否同步更新或归档该卡。
+6. **卡片粒度 = 本轮阶段任务，禁建「无限期持续维护」卡**：
+   - 每张卡片只代表当前阶段可验收的一步，不代表某份活文档（如术语表、用户故事、建模文档）的整个项目周期。
+   - 建卡或更新卡片 `title`/`content`/`purpose` 时，禁止只写无边界动词（如「持续维护」「持续迭代」「配合推进」），必须写明本轮阶段目标与收口口径。
+   - **阶段产出落地即进 `pending_review`**：只要本轮交付物或阶段结论完成，即使该文档后续迭代还会再改，AI 必须立即调用 `why_submit_task` 推进到 `pending_review`，不得把已出产出的卡滞留在 `in_progress`。
+   - **后续再更新 = 开新卡 + 衔接**：未来迭代再次修订同一活文档时，新建一张阶段任务卡并用 `parent` 或 `link` 挂回前序卡片，保持因果链连续、看板清爽。
 
 ## 标准认领与执行流程
 
@@ -49,4 +57,5 @@ description: >-
    - **裁决权在用户**：未经用户在对话中明确拍板，禁止调用 `why_log_event(event_type="decision", user_approved=true)`。
 5. **交差到「待验收」**：完成工作后，调用 `why_submit_task` 写入精炼结果摘要与交付物链接（本地相对路径如 `outputs/report.md` 或 URL），状态自动变为 `pending_review`（待验收）。
    - **验收权在用户**：不要自行标 `done`；只有用户在对话中明确说“验收通过/标为已完成”时，才可带 `user_approved=true` 调用 `why_approve_task`。
+   - **批量收口提示**：完成一批阶段任务，或发现多张 `in_progress` 卡已带交付物 / 明显滞后时，主动调用 `why_open_board` 弹出交互看板供用户在 Antigravity 内直接勾选并批量标为 `done`（或在无面板环境列出分组收口清单供用户一次性批复）。
 6. **卡住时及时释放**：缺少外部输入、权限或需要用户裁决时，调用 `why_unclaim_task(task_id, state="blocked", note="卡点说明")`，把控制权交回看板。

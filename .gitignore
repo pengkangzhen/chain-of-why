@@ -1,3 +1,4 @@
 __pycache__/
 *.pyc
 .whylog/
+ui/node_modules/

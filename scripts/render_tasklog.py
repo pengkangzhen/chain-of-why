@@ -774,6 +774,91 @@ def approve_task(
         lock.unlink(missing_ok=True)
 
 
+def batch_update_tasks(
+    root: Path,
+    task_ids: list[str],
+    *,
+    status: str | None = None,
+    tier: str | None = None,
+    note: str = "",
+    by: str = "human",
+    user_approved: bool = False,
+) -> list[str]:
+    by = str(by or "").strip() or "human"
+    if not isinstance(task_ids, list) or not task_ids:
+        raise ValueError("task_ids 必须是非空列表")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw_id in task_ids:
+        s = str(raw_id or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            deduped.append(s)
+    if not deduped:
+        raise ValueError("task_ids 不能为空")
+
+    norm_status: str | None = None
+    if status is not None and str(status).strip():
+        norm_status = _norm_status(str(status).strip())
+        if norm_status not in STATUSES:
+            raise ValueError(f"非法状态：{status}")
+
+    norm_tier: str | None = None
+    if tier is not None and str(tier).strip():
+        norm_tier = _norm_tier(str(tier).strip())
+
+    clean_note = str(note or "").strip()
+    if norm_status is None and norm_tier is None and not clean_note:
+        raise ValueError("status、tier、note 至少需提供一项")
+
+    if by != "human" and not user_approved:
+        if norm_status == "done":
+            raise ValueError("验收权在用户：agent 标记已完成须 user_approved=True（见证用户已明确确认验收）；请先使用 submit 提交待验收")
+        if norm_tier == "adr":
+            raise ValueError("晋升权在用户：agent 晋升为 adr 须 user_approved=True（见证用户已明确拍板）")
+
+    lock = _acquire_add_lock(root)
+    try:
+        tasks = build_tasks(load_events(root))
+        resolved_ids: list[str] = []
+        for raw_id in deduped:
+            tid = resolve_task_ref(root, raw_id) if raw_id.startswith("@") else raw_id
+            if tid not in tasks:
+                raise ValueError(f"未知任务：{tid}")
+            if tid not in resolved_ids:
+                resolved_ids.append(tid)
+
+        ts = now_ts()
+        updated_ids: list[str] = []
+        for tid in resolved_ids:
+            task = tasks[tid]
+            changed = False
+            if norm_tier is not None and norm_tier != (task.get("tier") or DEFAULT_TIER):
+                append_event(root, {"ts": ts, "by": by, "task": tid, "type": "task.update", "tier": norm_tier})
+                changed = True
+            status_written = False
+            if norm_status is not None and norm_status != task["status"]:
+                sev: dict = {"ts": ts, "by": by, "task": tid, "type": "status", "state": norm_status}
+                if clean_note:
+                    sev["note"] = clean_note
+                append_event(root, sev)
+                status_written = True
+                changed = True
+            if clean_note and not status_written:
+                append_event(root, {"ts": ts, "by": by, "task": tid, "type": "note", "text": clean_note})
+                changed = True
+            if changed:
+                updated_ids.append(tid)
+
+        if updated_ids:
+            render_views(root)
+            inner_git_commit(root, f"batch update {len(updated_ids)} tasks")
+            _update_runlog_marker(_repo_for(root), root)
+        return updated_ids
+    finally:
+        lock.unlink(missing_ok=True)
+
+
 def log_task_event(
     root: Path,
     task_id: str,

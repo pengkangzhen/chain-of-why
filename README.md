@@ -94,8 +94,9 @@ python3 scripts/render_tasklog.py approve T-20261105-1 --by human
 
 仓库内置纯标准库、零依赖的工作区插件 `.agents/plugins/chain-of-why/`，打开项目即可自动发现：
 
-- **MCP Server**（`scripts/mcp_server.py`）：暴露 8 个强类型工具（`why_list_tasks` / `why_get_task` / `why_create_task` / `why_claim_task` / `why_unclaim_task` / `why_log_event` / `why_submit_task` / `why_approve_task`），通过 newline-delimited JSON-RPC 2.0 stdio 与 Antigravity 通信。
-- **Skill**（`.agents/plugins/chain-of-why/skills/chain-of-why/SKILL.md`）：规定完整认领流程——先查待认领 (`todo`) → 读详情 → `claim` → 执行留痕 → **`submit` 提交到 `pending_review`（待验收）**，裁决权与验收权始终保留给用户。
+- **MCP Server**（`scripts/mcp_server.py`）：暴露核心任务工具（`why_list_tasks` / `why_get_task` / `why_create_task` / `why_claim_task` / `why_unclaim_task` / `why_log_event` / `why_submit_task` / `why_approve_task`）以及交互看板工具 `why_open_board` 与 4 个仅 UI 可见的 `why_app_*` 工具，通过 newline-delimited JSON-RPC 2.0 stdio 与 Antigravity 通信。
+- **嵌入式 MCP App 看板**（`ui://chain-of-why/board.html`，预打包为单文件 `scripts/mcp_app.html`）：支持对话内嵌、右侧边栏（`aux_pane`）和左侧导航全屏页（`global`）三种入口，可直接点击修改状态/生命周期、勾选批量标为 `done`/`adr`、或基于已完成卡片一键创建下一阶段新卡；部署到其他项目时将 `scripts/mcp_app.html` 与 `scripts/mcp_server.py` 一并放入即可，运行时依然保持零依赖。
+- **Skill**（`.agents/plugins/chain-of-why/skills/chain-of-why/SKILL.md`）：规定完整认领与收口流程——先查待认领 (`todo`) → 读详情 → `claim` → 执行留痕 → **阶段产出落地即 `submit` 提交到 `pending_review`（待验收）**，后续再改活文档则新建阶段卡并 `parent`/`link` 衔接；裁决权与验收权始终保留给用户。
 - **Hooks**（`.agents/plugins/chain-of-why/hooks.json`）：`SessionStart` 自动注入当前待认领与未结任务摘要；`Stop` 在检测到未落账裁决信号时提醒一次（`render_tasklog.py hook antigravity session-start|stop`）。
 
 项目目标行：自动提取 `AGENTS.md`（或 `CLAUDE.md`）「## 项目概况」首段显示在总览页——引用而非复制，不制造第二份事实源。

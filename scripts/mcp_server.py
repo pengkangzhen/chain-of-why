@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +33,102 @@ def _load_core():
 core = _load_core()
 
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "chain-of-why", "version": "1.0.0"}
+SERVER_INFO = {"name": "chain-of-why", "version": "1.1.0"}
+
+APP_URI = "ui://chain-of-why/board.html"
+APP_MIME = "text/html;profile=mcp-app"
+DEFAULT_APP_HTML = _SCRIPTS_DIR / "mcp_app.html"
+DEFAULT_REGISTRY = Path.home() / ".config" / "chain-of-why" / "projects.json"
 
 _DEFAULT_ROOT: Path | None = None
+
+
+def _registry_path() -> Path | None:
+    if "WHYLOG_REGISTRY" in os.environ:
+        val = os.environ["WHYLOG_REGISTRY"].strip()
+        if not val:
+            return None
+        return Path(val).expanduser().resolve()
+    return DEFAULT_REGISTRY
+
+
+def _is_temp_path(p: Path) -> bool:
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+    tmp_roots = {Path(tempfile.gettempdir()).resolve(), Path("/tmp"), Path("/private/tmp")}
+    for tr in tmp_roots:
+        try:
+            resolved.relative_to(tr)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _load_registry() -> dict[str, Any]:
+    reg_path = _registry_path()
+    if reg_path is None or not reg_path.is_file():
+        return {"last_project": "", "projects": []}
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"last_project": "", "projects": []}
+        projects = [str(p) for p in data.get("projects", []) if isinstance(p, str) and p.strip()]
+        last_project = str(data.get("last_project") or "").strip()
+        return {"last_project": last_project, "projects": projects}
+    except (OSError, json.JSONDecodeError):
+        return {"last_project": "", "projects": []}
+
+
+def _register_project(root: Path, *, set_last: bool = True) -> None:
+    if not (core.chain_file(root).exists() or root.is_dir()):
+        return
+    reg_path = _registry_path()
+    if reg_path is None:
+        return
+    if "WHYLOG_REGISTRY" not in os.environ and _is_temp_path(root):
+        return
+    proj = str(core._repo_for(root).resolve())
+    data = _load_registry()
+    projects = [proj] + [p for p in data["projects"] if p != proj]
+    data["projects"] = projects[:20]
+    if set_last or not data["last_project"]:
+        data["last_project"] = proj
+    try:
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = reg_path.with_suffix(reg_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(reg_path)
+    except OSError:
+        pass
+
+
+def _list_known_projects() -> list[dict[str, str]]:
+    data = _load_registry()
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    candidates = ([data["last_project"]] if data["last_project"] else []) + data["projects"]
+    for raw in candidates:
+        if not raw or raw in seen:
+            continue
+        p = Path(raw).expanduser()
+        if (p / ".whylog").is_dir():
+            seen.add(raw)
+            out.append({"name": p.name, "path": str(p.resolve())})
+    return out
+
+
+def _load_app_html() -> str:
+    override = os.environ.get("WHYLOG_APP_HTML", "").strip()
+    target = Path(override).expanduser().resolve() if override else DEFAULT_APP_HTML
+    if not target.is_file():
+        raise FileNotFoundError(f"MCP App HTML not found: {target}")
+    text = target.read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"MCP App HTML is empty: {target}")
+    return text
 
 
 def _resolve_root(project_dir: str | None = None) -> Path:
@@ -43,7 +137,9 @@ def _resolve_root(project_dir: str | None = None) -> Path:
       1. Explicit per-tool project_dir (uses directly if named .whylog, else <dir>/.whylog)
       2. CLI --root argument (_DEFAULT_ROOT)
       3. WHYLOG_ROOT env var
-      4. Walk upward from cwd looking for .whylog or .git, else cwd/.whylog
+      4. Walk upward from cwd looking ONLY for an existing .whylog directory
+      5. Registry last_project (when its .whylog directory exists)
+      6. Walk upward from cwd looking for .git, else cwd/.whylog
     """
     if project_dir and str(project_dir).strip():
         p = Path(str(project_dir).strip()).expanduser().resolve()
@@ -57,6 +153,12 @@ def _resolve_root(project_dir: str | None = None) -> Path:
     for base in (cwd, *cwd.parents):
         if (base / ".whylog").is_dir():
             return base / ".whylog"
+    last_project = _load_registry().get("last_project") or ""
+    if last_project:
+        lp = Path(last_project).expanduser()
+        if (lp / ".whylog").is_dir():
+            return lp.resolve() / ".whylog"
+    for base in (cwd, *cwd.parents):
         if (base / ".git").exists():
             return base / ".whylog"
     return cwd / ".whylog"
@@ -124,7 +226,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "why_create_task",
         "description": (
             "Create a new task card on the Kanban board (defaults to status='todo', tier='spike'). "
-            "Creating directly as tier='adr' (officially adopted) requires user_approved=true."
+            "Creating directly as tier='adr' (officially adopted) requires user_approved=true. "
+            "Each card must represent a bounded current-phase unit of work (no open-ended "
+            "'ongoing maintenance' wording; subsequent iterations create a new card linked via parent or link)."
         ),
         "inputSchema": {
             "type": "object",
@@ -233,7 +337,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "why_submit_task",
         "description": (
             "Submit finished work for human review: updates content, merges deliverable links, "
-            "and transitions the card to 'pending_review' (待验收)."
+            "and transitions the card to 'pending_review' (待验收). Call this as soon as the current "
+            "phase deliverable is ready — even for living documents that will be updated again in "
+            "future iterations — rather than leaving the card in 'in_progress'."
         ),
         "inputSchema": {
             "type": "object",
@@ -266,11 +372,175 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["task_id"],
         },
     },
+    {
+        "name": "why_open_board",
+        "description": (
+            "Open the interactive Chain of Why Kanban board UI in Antigravity (inline or side pane) "
+            "so the user can directly click to change task status, promote tiers, batch-close completed "
+            "phase tasks, or create next-phase cards."
+        ),
+        "_meta": {
+            "ui": {"resourceUri": APP_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Chain of Why", "hideFloatingComposer": True},
+                    {"type": "global", "title": "Chain of Why"},
+                ]
+            },
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "description": "Optional initial status filter (comma-separated).",
+                },
+                "tier": {
+                    "type": "string",
+                    "description": "Optional initial tier filter (comma-separated).",
+                },
+                "unit": {
+                    "type": "string",
+                    "description": "Optional initial module/unit prefix filter.",
+                },
+                "include_done": {
+                    "type": "boolean",
+                    "description": "Include done tasks in the board snapshot (default true).",
+                },
+                "include_archived": {
+                    "type": "boolean",
+                    "description": "Include archived tasks in the board snapshot (default false).",
+                },
+                "project_dir": {
+                    "type": "string",
+                    "description": "Optional project root or .whylog path.",
+                },
+            },
+        },
+    },
+    {
+        "name": "why_app_board_state",
+        "description": "App-only: refresh the full Chain of Why board snapshot for the embedded UI.",
+        "_meta": {"ui": {"visibility": ["app"]}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string"},
+                "include_archived": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "why_app_update_task",
+        "description": "App-only: direct human UI update for a single task card.",
+        "_meta": {"ui": {"visibility": ["app"]}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "status": {"type": "string", "enum": list(core.STATUSES)},
+                "tier": {"type": "string", "enum": list(core.TIERS)},
+                "title": {"type": "string"},
+                "unit": {"type": "string"},
+                "assignee": {"type": "string"},
+                "content": {"type": "string"},
+                "note": {"type": "string"},
+                "include_archived": {"type": "boolean"},
+                "project_dir": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "why_app_batch_update",
+        "description": "App-only: direct human UI batch update for multiple task cards.",
+        "_meta": {"ui": {"visibility": ["app"]}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "status": {"type": "string", "enum": list(core.STATUSES)},
+                "tier": {"type": "string", "enum": list(core.TIERS)},
+                "note": {"type": "string"},
+                "include_archived": {"type": "boolean"},
+                "project_dir": {"type": "string"},
+            },
+            "required": ["task_ids"],
+        },
+    },
+    {
+        "name": "why_app_create_task",
+        "description": "App-only: direct human UI creation of a new phase task card.",
+        "_meta": {"ui": {"visibility": ["app"]}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "unit": {"type": "string"},
+                "parent": {"type": "string"},
+                "status": {"type": "string", "enum": list(core.STATUSES)},
+                "tier": {"type": "string", "enum": list(core.TIERS)},
+                "content": {"type": "string"},
+                "assignee": {"type": "string"},
+                "include_archived": {"type": "boolean"},
+                "project_dir": {"type": "string"},
+            },
+            "required": ["title", "unit"],
+        },
+    },
 ]
 
 
+def _build_board_snapshot(
+    root: Path,
+    *,
+    include_archived: bool = False,
+    initial_filter: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    repo = core._repo_for(root)
+    stages = core.load_stages(repo)
+    items = core.list_tasks(
+        root,
+        include_done=True,
+        include_archived=include_archived,
+    )
+    counts = {st: 0 for st in core.STATUSES}
+    for it in items:
+        st = it.get("status")
+        if st in counts:
+            counts[st] += 1
+    known = _list_known_projects()
+    repo_str = str(repo.resolve())
+    if (repo / ".whylog").is_dir() and all(kp["path"] != repo_str for kp in known):
+        known.insert(0, {"name": repo.name, "path": repo_str})
+    return {
+        "ok": True,
+        "project_dir": str(repo),
+        "project_name": repo.name,
+        "whylog_root": str(root),
+        "has_store": core.chain_file(root).exists(),
+        "known_projects": known,
+        "stages": [{"key": k, "label": lbl, "question": q} for k, lbl, q in stages],
+        "statuses": list(core.STATUSES),
+        "status_zh": core.STATUS_ZH,
+        "tiers": list(core.TIERS),
+        "tier_zh": core.TIER_SHORT_ZH,
+        "counts": counts,
+        "tasks": items,
+        "initial_filter": initial_filter or {},
+    }
+
+
 def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
+    explicit_dir = bool(args.get("project_dir") and str(args.get("project_dir")).strip())
     root = _resolve_root(args.get("project_dir"))
+    if name in ("why_open_board", "why_app_board_state") and root.is_dir():
+        _register_project(root, set_last=explicit_dir)
+    elif core.chain_file(root).exists():
+        _register_project(root, set_last=explicit_dir)
     if name == "why_list_tasks":
         items = core.list_tasks(
             root,
@@ -388,6 +658,90 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         )
         return {"ok": True, "task": task}
 
+    if name == "why_open_board":
+        initial_filter: dict[str, Any] = {}
+        for key in ("status", "tier", "unit"):
+            val = args.get(key)
+            if val is not None and str(val).strip():
+                initial_filter[key] = str(val).strip()
+        if "include_done" in args:
+            initial_filter["include_done"] = bool(args["include_done"])
+        return _build_board_snapshot(
+            root,
+            include_archived=bool(args.get("include_archived", False)),
+            initial_filter=initial_filter,
+        )
+
+    if name == "why_app_board_state":
+        return _build_board_snapshot(
+            root,
+            include_archived=bool(args.get("include_archived", False)),
+        )
+
+    if name == "why_app_update_task":
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task_id is required")
+        resolved = core.resolve_task_ref(root, task_id) if task_id.startswith("@") else task_id
+        body = {
+            k: args[k]
+            for k in ("status", "tier", "title", "unit", "assignee", "content", "note")
+            if k in args and args[k] is not None
+        }
+        core._api_update_task(root, resolved, body)
+        return {
+            "ok": True,
+            "updated_id": resolved,
+            "board": _build_board_snapshot(
+                root,
+                include_archived=bool(args.get("include_archived", False)),
+            ),
+        }
+
+    if name == "why_app_batch_update":
+        task_ids = args.get("task_ids")
+        if not isinstance(task_ids, list) or not task_ids:
+            raise ValueError("task_ids must be a non-empty list")
+        updated = core.batch_update_tasks(
+            root,
+            task_ids,
+            status=args.get("status"),
+            tier=args.get("tier"),
+            note=str(args.get("note") or ""),
+            by="human",
+        )
+        return {
+            "ok": True,
+            "updated_ids": updated,
+            "board": _build_board_snapshot(
+                root,
+                include_archived=bool(args.get("include_archived", False)),
+            ),
+        }
+
+    if name == "why_app_create_task":
+        body = {
+            "title": args.get("title"),
+            "unit": args.get("unit"),
+            "parent": args.get("parent") or "",
+            "tier": args.get("tier") or core.DEFAULT_TIER,
+            "status": args.get("status") or "todo",
+            "content": args.get("content") or "",
+            "assignee": args.get("assignee") or "",
+            "by": "human",
+            "user_approved": True,
+        }
+        tid = core._api_create_task(root, body)
+        _register_project(root, set_last=True)
+        return {
+            "ok": True,
+            "id": tid,
+            "board": _build_board_snapshot(
+                root,
+                include_archived=bool(args.get("include_archived", False)),
+            ),
+        }
+
     raise KeyError(f"unknown tool: {name}")
 
 
@@ -421,12 +775,46 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         version = requested if requested in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
         return _ok_resp(req_id, {
             "protocolVersion": version,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "serverInfo": SERVER_INFO,
         })
 
     if method == "ping":
         return _ok_resp(req_id, {})
+
+    if method == "resources/list":
+        return _ok_resp(req_id, {
+            "resources": [
+                {
+                    "uri": APP_URI,
+                    "name": "Chain of Why Board",
+                    "description": "Interactive Kanban and phase-task closeout board for Chain of Why.",
+                    "mimeType": APP_MIME,
+                    "_meta": {"ui": {"prefersBorder": False}},
+                }
+            ]
+        })
+
+    if method == "resources/read":
+        if not isinstance(params, dict):
+            return _err_resp(req_id, -32602, "Invalid params: expected object")
+        uri = params.get("uri")
+        if uri != APP_URI:
+            return _err_resp(req_id, -32002, f"Resource not found: {uri}")
+        try:
+            html_text = _load_app_html()
+        except Exception as e:
+            return _err_resp(req_id, -32603, f"Failed to read app resource: {e}")
+        return _ok_resp(req_id, {
+            "contents": [
+                {
+                    "uri": APP_URI,
+                    "mimeType": APP_MIME,
+                    "text": html_text,
+                    "_meta": {"ui": {"prefersBorder": False}},
+                }
+            ]
+        })
 
     if method == "tools/list":
         return _ok_resp(req_id, {"tools": TOOLS})
@@ -440,10 +828,36 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
             return _err_resp(req_id, -32602, "Invalid params: name must be string, arguments object")
         try:
             payload = _dispatch_tool(name, args)
-            return _ok_resp(req_id, {
-                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+            if name == "why_open_board" and isinstance(payload, dict):
+                open_items = [
+                    {
+                        "id": t["id"],
+                        "title": t["title"],
+                        "status": t["status"],
+                        "tier": t["tier"],
+                        "module": t["module"],
+                    }
+                    for t in payload.get("tasks", [])
+                    if t.get("status") != "done"
+                ]
+                summary = {
+                    "ok": True,
+                    "project_name": payload.get("project_name", ""),
+                    "project_dir": payload.get("project_dir", ""),
+                    "counts": payload.get("counts", {}),
+                    "open_count": len(open_items),
+                    "open_tasks": open_items,
+                }
+                content_text = json.dumps(summary, ensure_ascii=False)
+            else:
+                content_text = json.dumps(payload, ensure_ascii=False)
+            result: dict[str, Any] = {
+                "content": [{"type": "text", "text": content_text}],
                 "isError": False,
-            })
+            }
+            if isinstance(payload, dict):
+                result["structuredContent"] = payload
+            return _ok_resp(req_id, result)
         except KeyError as e:
             return _err_resp(req_id, -32602, str(e))
         except (ValueError, SystemExit) as e:
