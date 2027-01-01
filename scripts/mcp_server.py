@@ -33,7 +33,7 @@ def _load_core():
 core = _load_core()
 
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "chain-of-why", "version": "1.1.0"}
+SERVER_INFO = {"name": "chain-of-why", "version": "2.0.0"}
 
 APP_URI = "ui://chain-of-why/board.html"
 APP_MIME = "text/html;profile=mcp-app"
@@ -186,26 +186,28 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "why_list_tasks",
         "description": (
-            "List tasks on the chain-of-why Kanban board. Filter by status and/or lifecycle "
-            "tier (adr, rfc, spike, archived). Use tier='adr' to list officially adopted "
-            "deliverables, or status='todo' and unassigned_only=true to find claimable cards."
+            "List tasks on the four-quadrant Chain of Why project asset board. "
+            "Filter by quadrant (delivered, spike_done, planned, shelved), status, tier, or unit. "
+            "Use quadrant='delivered' (or tier='deliverable') for formally adopted external deliverables."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "quadrant": {
+                    "type": "string",
+                    "description": "Optional comma-separated quadrants: delivered,spike_done,planned,shelved.",
+                },
                 "status": {
                     "type": "string",
-                    "description": "Optional comma-separated statuses: todo,in_progress,pending_review,blocked,done.",
+                    "description": "Optional comma-separated statuses: planned,done,shelved.",
                 },
                 "tier": {
                     "type": "string",
-                    "description": "Optional comma-separated lifecycle tiers: adr,rfc,spike,archived.",
+                    "description": "Optional comma-separated delivery boundaries: deliverable,spike.",
                 },
                 "unit": {"type": "string", "description": "Optional module/unit prefix filter."},
-                "assignee": {"type": "string", "description": "Optional assignee filter."},
-                "unassigned_only": {"type": "boolean", "description": "If true, return only unassigned tasks."},
                 "include_done": {"type": "boolean", "description": "Include done tasks (default true)."},
-                "include_archived": {"type": "boolean", "description": "Include archived tasks when tier is unset (default false)."},
+                "include_shelved": {"type": "boolean", "description": "Include shelved tasks (default true)."},
                 "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
             },
         },
@@ -225,70 +227,127 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "why_create_task",
         "description": (
-            "Create a new task card on the Kanban board (defaults to status='todo', tier='spike'). "
-            "Creating directly as tier='adr' (officially adopted) requires user_approved=true. "
-            "Each card must represent a bounded current-phase unit of work (no open-ended "
-            "'ongoing maintenance' wording; subsequent iterations create a new card linked via parent or link)."
+            "Create a new card on the project asset board (defaults to status='planned', tier='spike'). "
+            "Set status='done' for already-completed internal work, or status='shelved' for discussed ideas "
+            "not pursued. Setting tier='deliverable' (external delivery) requires user_approved=true."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Concise task title."},
+                "title": {"type": "string", "description": "Concise card title."},
                 "unit": {"type": "string", "description": "Module/unit key (e.g. 0-data, 1-risk, misc)."},
                 "tier": {
                     "type": "string",
                     "enum": list(core.TIERS),
-                    "description": "Lifecycle tier: spike (default, exploratory) | rfc | adr (requires user_approved=true) | archived.",
+                    "description": "Delivery boundary: spike (default) | deliverable (external delivery; requires user_approved=true).",
                 },
-                "parent": {"type": "string", "description": "Optional parent task ID when forking a subtask (e.g. T-20261230-2)."},
+                "parent": {"type": "string", "description": "Optional parent task ID when forking a subtask."},
                 "status": {
                     "type": "string",
                     "enum": list(core.STATUSES),
-                    "description": "Initial status (default 'todo').",
+                    "description": "Initial status: planned (default) | done | shelved.",
                 },
-                "content": {"type": "string", "description": "Task description, progress, or summary."},
-                "purpose": {"type": "string", "description": "Contract purpose."},
+                "content": {"type": "string", "description": "Concise summary, outcome, or reason not pursued."},
+                "purpose": {"type": "string", "description": "One-sentence goal for this bounded phase."},
+                "input": {"type": "string", "description": "One-sentence semantic input summary."},
+                "action": {"type": "string", "description": "One-sentence core method/approach."},
+                "output": {"type": "string", "description": "One-sentence semantic output summary."},
                 "deliverables": _DELIVERABLES_SCHEMA,
-                "assignee": {"type": "string", "description": "Optional assignee."},
                 "by": {"type": "string", "description": "Author identifier (default 'antigravity')."},
-                "user_approved": {"type": "boolean", "description": "Attest explicit user approval when tier='adr'."},
+                "user_approved": {"type": "boolean", "description": "Attest explicit user approval when tier='deliverable'."},
                 "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
             },
             "required": ["title", "unit"],
         },
     },
     {
-        "name": "why_claim_task",
+        "name": "why_complete_task",
         "description": (
-            "Claim a task card before working on it: transitions status to in_progress "
-            "and sets assignee. Rejects if done, pending_review, or claimed by another agent "
-            "unless force=true."
+            "Mark finished work as 'done' directly (defaults to spike_done with NO human approval required). "
+            "Updates content, merges deliverable links, and optionally updates contract fields. "
+            "Only passing tier='deliverable' (external delivery) requires user_approved=true."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "Task ID or @last."},
-                "by": {"type": "string", "description": "Claimant name (default 'antigravity')."},
-                "note": {"type": "string", "description": "Optional claim note."},
-                "force": {"type": "boolean", "description": "Force takeover of an in-progress card."},
+                "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
+                "content": {"type": "string", "description": "Concise summary of what was completed."},
+                "purpose": {"type": "string", "description": "Optional revised one-sentence goal."},
+                "input": {"type": "string", "description": "Optional revised one-sentence semantic input."},
+                "action": {"type": "string", "description": "Optional revised one-sentence core approach."},
+                "output": {"type": "string", "description": "Optional revised one-sentence semantic output."},
+                "deliverables": _DELIVERABLES_SCHEMA,
+                "tier": {"type": "string", "enum": list(core.TIERS), "description": "Optional delivery boundary override."},
+                "note": {"type": "string", "description": "Optional completion note."},
+                "user_approved": {"type": "boolean", "description": "Attest explicit user approval when tier='deliverable'."},
                 "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
             },
             "required": ["task_id"],
         },
     },
     {
-        "name": "why_unclaim_task",
-        "description": "Release a claimed task card back to 'todo' or 'blocked' and clear assignee.",
+        "name": "why_shelve_task",
+        "description": (
+            "Move an idea or task to 'shelved' (想过未落地) so it stays visible without cluttering planned work. "
+            "Shelving an existing ADR requires user_approved=true."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "Task ID or @last."},
                 "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
-                "state": {"type": "string", "enum": ["todo", "blocked"], "description": "Target state (default 'todo')."},
-                "note": {"type": "string", "description": "Optional reason for unclaiming or blocking."},
+                "content": {"type": "string", "description": "Optional updated summary."},
+                "note": {"type": "string", "description": "Why this idea was not pursued or shelved."},
+                "user_approved": {"type": "boolean", "description": "Attest explicit user approval if shelving an ADR."},
                 "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
             },
             "required": ["task_id"],
+        },
+    },
+    {
+        "name": "why_update_task",
+        "description": (
+            "Update a single task card's status, delivery boundary (tier), title, unit, parent, content, or deliverables. "
+            "Promoting to or modifying tier='deliverable' requires user_approved=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task ID or @last."},
+                "status": {"type": "string", "enum": list(core.STATUSES)},
+                "tier": {"type": "string", "enum": list(core.TIERS)},
+                "title": {"type": "string"},
+                "unit": {"type": "string"},
+                "parent": {"type": "string"},
+                "content": {"type": "string"},
+                "deliverables": _DELIVERABLES_SCHEMA,
+                "note": {"type": "string"},
+                "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
+                "user_approved": {"type": "boolean", "description": "Attest explicit user approval when touching tier='deliverable'."},
+                "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "why_batch_update",
+        "description": (
+            "Batch-update status/tier/note across multiple task cards (useful for board triage/hygiene). "
+            "Promoting to or modifying tier='deliverable' requires user_approved=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {"type": "array", "items": {"type": "string"}},
+                "status": {"type": "string", "enum": list(core.STATUSES)},
+                "tier": {"type": "string", "enum": list(core.TIERS)},
+                "note": {"type": "string"},
+                "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
+                "user_approved": {"type": "boolean", "description": "Attest explicit user approval when touching tier='deliverable'."},
+                "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
+            },
+            "required": ["task_ids"],
         },
     },
     {
@@ -323,10 +382,14 @@ TOOLS: list[dict[str, Any]] = [
                 "unit": {"type": "string"},
                 "parent": {"type": "string"},
                 "tier": {"type": "string", "enum": list(core.TIERS)},
+                "purpose": {"type": "string"},
+                "input": {"type": "string"},
+                "action": {"type": "string"},
+                "output": {"type": "string"},
                 "content": {"type": "string"},
                 "deliverables": _DELIVERABLES_SCHEMA,
                 "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
-                "user_approved": {"type": "boolean", "description": "Attest explicit user approval for a decision or promotion to tier='adr'."},
+                "user_approved": {"type": "boolean", "description": "Attest explicit user approval for a decision or promotion to tier='deliverable'."},
                 "raw": {"type": "boolean", "description": "Bypass trivial-word gate explicitly."},
                 "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
             },
@@ -334,50 +397,10 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "why_submit_task",
-        "description": (
-            "Submit finished work for human review: updates content, merges deliverable links, "
-            "and transitions the card to 'pending_review' (待验收). Call this as soon as the current "
-            "phase deliverable is ready — even for living documents that will be updated again in "
-            "future iterations — rather than leaving the card in 'in_progress'."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "description": "Task ID or @last."},
-                "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
-                "content": {"type": "string", "description": "Summary of what was completed."},
-                "deliverables": _DELIVERABLES_SCHEMA,
-                "note": {"type": "string", "description": "Optional handoff note for the reviewer."},
-                "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
-            },
-            "required": ["task_id"],
-        },
-    },
-    {
-        "name": "why_approve_task",
-        "description": (
-            "Mark a task card as 'done'. Because acceptance belongs to the user, agents "
-            "must pass user_approved=true witnessing explicit user confirmation."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "description": "Task ID or @last."},
-                "by": {"type": "string", "description": "Actor name (default 'antigravity')."},
-                "note": {"type": "string", "description": "Optional approval note."},
-                "user_approved": {"type": "boolean", "description": "Attest explicit user acceptance."},
-                "project_dir": {"type": "string", "description": "Optional project root or .whylog path."},
-            },
-            "required": ["task_id"],
-        },
-    },
-    {
         "name": "why_open_board",
         "description": (
-            "Open the interactive Chain of Why Kanban board UI in Antigravity (inline or side pane) "
-            "so the user can directly click to change task status, promote tiers, batch-close completed "
-            "phase tasks, or create next-phase cards."
+            "Open the interactive four-quadrant Chain of Why board UI in Antigravity (inline or side pane) "
+            "so the user can view delivered/spike_done/planned/shelved items and toggle quadrants directly."
         ),
         "_meta": {
             "ui": {"resourceUri": APP_URI},
@@ -391,25 +414,21 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "quadrant": {
+                    "type": "string",
+                    "description": "Optional initial quadrant tab: delivered | spike_done | planned | shelved.",
+                },
                 "status": {
                     "type": "string",
-                    "description": "Optional initial status filter (comma-separated).",
+                    "description": "Optional initial status filter: planned | done | shelved.",
                 },
                 "tier": {
                     "type": "string",
-                    "description": "Optional initial tier filter (comma-separated).",
+                    "description": "Optional initial delivery boundary filter: deliverable | spike.",
                 },
                 "unit": {
                     "type": "string",
-                    "description": "Optional initial module/unit prefix filter.",
-                },
-                "include_done": {
-                    "type": "boolean",
-                    "description": "Include done tasks in the board snapshot (default true).",
-                },
-                "include_archived": {
-                    "type": "boolean",
-                    "description": "Include archived tasks in the board snapshot (default false).",
+                    "description": "Optional initial module/unit filter.",
                 },
                 "project_dir": {
                     "type": "string",
@@ -426,7 +445,6 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project_dir": {"type": "string"},
-                "include_archived": {"type": "boolean"},
             },
         },
     },
@@ -442,10 +460,8 @@ TOOLS: list[dict[str, Any]] = [
                 "tier": {"type": "string", "enum": list(core.TIERS)},
                 "title": {"type": "string"},
                 "unit": {"type": "string"},
-                "assignee": {"type": "string"},
                 "content": {"type": "string"},
                 "note": {"type": "string"},
-                "include_archived": {"type": "boolean"},
                 "project_dir": {"type": "string"},
             },
             "required": ["task_id"],
@@ -465,7 +481,6 @@ TOOLS: list[dict[str, Any]] = [
                 "status": {"type": "string", "enum": list(core.STATUSES)},
                 "tier": {"type": "string", "enum": list(core.TIERS)},
                 "note": {"type": "string"},
-                "include_archived": {"type": "boolean"},
                 "project_dir": {"type": "string"},
             },
             "required": ["task_ids"],
@@ -473,7 +488,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "why_app_create_task",
-        "description": "App-only: direct human UI creation of a new phase task card.",
+        "description": "App-only: direct human UI creation of a new card.",
         "_meta": {"ui": {"visibility": ["app"]}},
         "inputSchema": {
             "type": "object",
@@ -484,8 +499,6 @@ TOOLS: list[dict[str, Any]] = [
                 "status": {"type": "string", "enum": list(core.STATUSES)},
                 "tier": {"type": "string", "enum": list(core.TIERS)},
                 "content": {"type": "string"},
-                "assignee": {"type": "string"},
-                "include_archived": {"type": "boolean"},
                 "project_dir": {"type": "string"},
             },
             "required": ["title", "unit"],
@@ -493,11 +506,9 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-
 def _build_board_snapshot(
     root: Path,
     *,
-    include_archived: bool = False,
     initial_filter: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     repo = core._repo_for(root)
@@ -505,13 +516,17 @@ def _build_board_snapshot(
     items = core.list_tasks(
         root,
         include_done=True,
-        include_archived=include_archived,
+        include_shelved=True,
     )
     counts = {st: 0 for st in core.STATUSES}
+    quad_counts = {q: 0 for q in core.QUADRANTS}
     for it in items:
         st = it.get("status")
         if st in counts:
             counts[st] += 1
+        q = it.get("quadrant")
+        if q in quad_counts:
+            quad_counts[q] += 1
     known = _list_known_projects()
     repo_str = str(repo.resolve())
     if (repo / ".whylog").is_dir() and all(kp["path"] != repo_str for kp in known):
@@ -524,6 +539,9 @@ def _build_board_snapshot(
         "has_store": core.chain_file(root).exists(),
         "known_projects": known,
         "stages": [{"key": k, "label": lbl, "question": q} for k, lbl, q in stages],
+        "quadrants": list(core.QUADRANTS),
+        "quadrant_zh": core.QUADRANT_ZH,
+        "quadrant_counts": quad_counts,
         "statuses": list(core.STATUSES),
         "status_zh": core.STATUS_ZH,
         "tiers": list(core.TIERS),
@@ -544,15 +562,24 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
     if name == "why_list_tasks":
         items = core.list_tasks(
             root,
+            quadrant=args.get("quadrant"),
             status=args.get("status"),
             tier=args.get("tier"),
             unit=args.get("unit"),
-            assignee=args.get("assignee"),
-            unassigned_only=bool(args.get("unassigned_only", False)),
-            include_archived=bool(args.get("include_archived", False)),
             include_done=bool(args.get("include_done", True)),
+            include_shelved=bool(args.get("include_shelved", True)),
         )
-        res: dict[str, Any] = {"ok": True, "count": len(items), "tasks": items}
+        quad_counts = {q: 0 for q in core.QUADRANTS}
+        for it in items:
+            qv = it.get("quadrant")
+            if qv in quad_counts:
+                quad_counts[qv] += 1
+        res: dict[str, Any] = {
+            "ok": True,
+            "count": len(items),
+            "quadrant_counts": quad_counts,
+            "tasks": items,
+        }
         drifted = sum(1 for it in items if it.get("drift"))
         lagging = sum(1 for it in items if it.get("lag"))
         if drifted:
@@ -573,42 +600,89 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             "unit": args.get("unit"),
             "parent": args.get("parent") or "",
             "tier": args.get("tier") or core.DEFAULT_TIER,
-            "status": args.get("status") or "todo",
+            "status": args.get("status") or "planned",
             "content": args.get("content") or "",
             "purpose": args.get("purpose") or "",
+            "input": args.get("input") or "",
+            "action": args.get("action") or "",
+            "output": args.get("output") or "",
             "deliverables": args.get("deliverables") or [],
-            "assignee": args.get("assignee") or "",
             "by": args.get("by") or "antigravity",
             "user_approved": bool(args.get("user_approved", False)),
         }
         tid = core._api_create_task(root, body)
         return {"ok": True, "id": tid, "task": core.get_task_detail(root, tid)}
 
-    if name == "why_claim_task":
+    if name == "why_complete_task":
         task_id = str(args.get("task_id") or "").strip()
         if not task_id:
             raise ValueError("task_id is required")
-        task = core.claim_task(
+        contract = {
+            k: args[k]
+            for k in ("purpose", "input", "action", "output")
+            if k in args and args[k] is not None
+        }
+        task = core.complete_task(
             root,
             task_id,
             by=str(args.get("by") or "antigravity"),
+            content=str(args.get("content") or ""),
+            deliverables=args.get("deliverables"),
+            contract=contract or None,
             note=str(args.get("note") or ""),
-            force=bool(args.get("force", False)),
+            tier=args.get("tier"),
+            user_approved=bool(args.get("user_approved", False)),
         )
         return {"ok": True, "task": task}
 
-    if name == "why_unclaim_task":
+    if name == "why_shelve_task":
         task_id = str(args.get("task_id") or "").strip()
         if not task_id:
             raise ValueError("task_id is required")
-        task = core.unclaim_task(
+        task = core.shelve_task(
             root,
             task_id,
             by=str(args.get("by") or "antigravity"),
-            state=str(args.get("state") or "todo"),
             note=str(args.get("note") or ""),
+            content=str(args.get("content") or ""),
+            user_approved=bool(args.get("user_approved", False)),
         )
         return {"ok": True, "task": task}
+
+    if name == "why_update_task":
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task_id is required")
+        task = core.update_task(
+            root,
+            task_id,
+            status=args.get("status"),
+            tier=args.get("tier"),
+            title=args.get("title") if "title" in args else None,
+            unit=args.get("unit") if "unit" in args else None,
+            parent=args.get("parent") if "parent" in args else None,
+            content=args.get("content") if "content" in args else None,
+            deliverables=args.get("deliverables") if "deliverables" in args else None,
+            note=str(args.get("note") or ""),
+            by=str(args.get("by") or "antigravity"),
+            user_approved=bool(args.get("user_approved", False)),
+        )
+        return {"ok": True, "task": task}
+
+    if name == "why_batch_update":
+        task_ids = args.get("task_ids")
+        if not isinstance(task_ids, list) or not task_ids:
+            raise ValueError("task_ids must be a non-empty list")
+        updated = core.batch_update_tasks(
+            root,
+            task_ids,
+            status=args.get("status"),
+            tier=args.get("tier"),
+            note=str(args.get("note") or ""),
+            by=str(args.get("by") or "antigravity"),
+            user_approved=bool(args.get("user_approved", False)),
+        )
+        return {"ok": True, "updated_ids": updated}
 
     if name == "why_log_event":
         task_id = str(args.get("task_id") or "").strip()
@@ -618,7 +692,8 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         payload_fields = (
             "text", "kind", "evidence", "option_id", "effect", "cost", "ref",
             "chosen", "rationale", "paper_line", "system_line", "supersedes",
-            "to", "why", "title", "unit", "parent", "tier", "content", "deliverables",
+            "to", "why", "title", "unit", "parent", "tier",
+            "purpose", "input", "action", "output", "content", "deliverables",
         )
         payload = {k: args[k] for k in payload_fields if k in args and args[k] is not None}
         return core.log_task_event(
@@ -631,52 +706,19 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             user_approved=bool(args.get("user_approved", False)),
         )
 
-    if name == "why_submit_task":
-        task_id = str(args.get("task_id") or "").strip()
-        if not task_id:
-            raise ValueError("task_id is required")
-        task = core.submit_task(
-            root,
-            task_id,
-            by=str(args.get("by") or "antigravity"),
-            content=str(args.get("content") or ""),
-            deliverables=args.get("deliverables"),
-            note=str(args.get("note") or ""),
-        )
-        return {"ok": True, "task": task}
-
-    if name == "why_approve_task":
-        task_id = str(args.get("task_id") or "").strip()
-        if not task_id:
-            raise ValueError("task_id is required")
-        task = core.approve_task(
-            root,
-            task_id,
-            by=str(args.get("by") or "antigravity"),
-            note=str(args.get("note") or ""),
-            user_approved=bool(args.get("user_approved", False)),
-        )
-        return {"ok": True, "task": task}
-
     if name == "why_open_board":
         initial_filter: dict[str, Any] = {}
-        for key in ("status", "tier", "unit"):
+        for key in ("quadrant", "status", "tier", "unit"):
             val = args.get(key)
             if val is not None and str(val).strip():
                 initial_filter[key] = str(val).strip()
-        if "include_done" in args:
-            initial_filter["include_done"] = bool(args["include_done"])
         return _build_board_snapshot(
             root,
-            include_archived=bool(args.get("include_archived", False)),
             initial_filter=initial_filter,
         )
 
     if name == "why_app_board_state":
-        return _build_board_snapshot(
-            root,
-            include_archived=bool(args.get("include_archived", False)),
-        )
+        return _build_board_snapshot(root)
 
     if name == "why_app_update_task":
         task_id = str(args.get("task_id") or "").strip()
@@ -685,17 +727,14 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         resolved = core.resolve_task_ref(root, task_id) if task_id.startswith("@") else task_id
         body = {
             k: args[k]
-            for k in ("status", "tier", "title", "unit", "assignee", "content", "note")
+            for k in ("status", "tier", "title", "unit", "content", "note")
             if k in args and args[k] is not None
         }
         core._api_update_task(root, resolved, body)
         return {
             "ok": True,
             "updated_id": resolved,
-            "board": _build_board_snapshot(
-                root,
-                include_archived=bool(args.get("include_archived", False)),
-            ),
+            "board": _build_board_snapshot(root),
         }
 
     if name == "why_app_batch_update":
@@ -713,10 +752,7 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return {
             "ok": True,
             "updated_ids": updated,
-            "board": _build_board_snapshot(
-                root,
-                include_archived=bool(args.get("include_archived", False)),
-            ),
+            "board": _build_board_snapshot(root),
         }
 
     if name == "why_app_create_task":
@@ -725,9 +761,8 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             "unit": args.get("unit"),
             "parent": args.get("parent") or "",
             "tier": args.get("tier") or core.DEFAULT_TIER,
-            "status": args.get("status") or "todo",
+            "status": args.get("status") or "planned",
             "content": args.get("content") or "",
-            "assignee": args.get("assignee") or "",
             "by": "human",
             "user_approved": True,
         }
@@ -736,10 +771,7 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
         return {
             "ok": True,
             "id": tid,
-            "board": _build_board_snapshot(
-                root,
-                include_archived=bool(args.get("include_archived", False)),
-            ),
+            "board": _build_board_snapshot(root),
         }
 
     raise KeyError(f"unknown tool: {name}")
@@ -829,24 +861,24 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         try:
             payload = _dispatch_tool(name, args)
             if name == "why_open_board" and isinstance(payload, dict):
-                open_items = [
+                planned_items = [
                     {
                         "id": t["id"],
                         "title": t["title"],
-                        "status": t["status"],
-                        "tier": t["tier"],
+                        "quadrant": t["quadrant"],
                         "module": t["module"],
                     }
                     for t in payload.get("tasks", [])
-                    if t.get("status") != "done"
+                    if t.get("status") == "planned"
                 ]
                 summary = {
                     "ok": True,
                     "project_name": payload.get("project_name", ""),
                     "project_dir": payload.get("project_dir", ""),
-                    "counts": payload.get("counts", {}),
-                    "open_count": len(open_items),
-                    "open_tasks": open_items,
+                    "total": len(payload.get("tasks", [])),
+                    "quadrant_counts": payload.get("quadrant_counts", {}),
+                    "planned_count": len(planned_items),
+                    "planned_tasks": planned_items,
                 }
                 content_text = json.dumps(summary, ensure_ascii=False)
             else:

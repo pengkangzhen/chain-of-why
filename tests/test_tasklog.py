@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -124,7 +125,7 @@ def test_backfill_ts_controls_id_date(tmp_path):
     mod.append_event(root, {"ts": "2026-10-17T21:00", "by": "claude-code", "task": "T-20261017-1",
                             "type": "task.new", "title": "旧", "unit": "u"})
     assert mod.next_task_id(root, "2026-10-17T21:30") == "T-20261017-2"
-    assert mod.next_task_id(root).startswith("T-2026")      # no ts -> today
+    assert mod.next_task_id(root).startswith(f"T-{datetime.now().strftime('%Y')}")  # no ts -> today
     assert mod.norm_ts(None)                                # None -> now, no error
     with pytest.raises(SystemExit):
         mod.norm_ts("2026-10-17 21:00")                     # space instead of T
@@ -319,73 +320,77 @@ def test_index_chain_shows_link_nodes_and_inbound_markers():
     assert "↩1" in html                                         # inbound marker on the divider
 
 
-def test_index_kanban_cards_five_fields_and_tiers():
+def test_index_kanban_cards_five_fields_and_quadrants():
     events = [
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
-         "title": "已完成任务", "unit": "1-risk/quant/extended-gpr", "tier": "adr",
+         "title": "正式交付任务", "unit": "1-risk/quant/extended-gpr", "tier": "deliverable",
          "content": "完成 240 国月度风险面板构建",
          "deliverables": [{"label": "风险热力图", "url": "outputs/risk_map.html"}]},
         {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "status",
          "state": "done"},
         {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new",
-         "title": "调研任务", "unit": "1-risk/b", "purpose": "探索备用口径", "tier": "spike"},
+         "title": "探索已完成任务", "unit": "1-risk/b", "purpose": "探索备用口径", "tier": "spike"},
         {"ts": "2026-10-02T11:00", "by": "h", "task": "T-2", "type": "finding",
          "kind": "survey", "text": "已有 44 国基线", "evidence": "https://example.com/doc"},
+        {"ts": "2026-10-02T12:00", "by": "h", "task": "T-2", "type": "status",
+         "state": "done"},
         {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new",
-         "title": "阻塞任务", "unit": "1-risk/c", "parent": "T-1", "tier": "rfc"},
-        {"ts": "2026-10-03T11:00", "by": "h", "task": "T-3", "type": "status",
-         "state": "blocked"},
+         "title": "计划要做任务", "unit": "1-risk/c", "parent": "T-1", "tier": "spike"},
         {"ts": "2026-10-03T12:00", "by": "h", "task": "T-3", "type": "link",
          "to": "T-2", "why": "复用结论"},
         {"ts": "2026-10-04T10:00", "by": "h", "task": "T-4", "type": "task.new",
-         "title": "未完成任务", "unit": "1-risk/d", "tier": "adr"},
+         "title": "想过未落地任务", "unit": "misc/x", "tier": "spike"},
         {"ts": "2026-10-04T11:00", "by": "h", "task": "T-4", "type": "status",
-         "state": "todo"},
-        {"ts": "2026-10-05T10:00", "by": "h", "task": "T-5", "type": "task.new",
-         "title": "归档旧方案", "unit": "misc/x", "tier": "archived"},
-        {"ts": "2026-10-05T11:00", "by": "h", "task": "T-5", "type": "status",
-         "state": "done"},
+         "state": "shelved"},
     ]
     tasks = mod.build_tasks(events)
     html = mod.index_page(tasks, [("1-risk", "风险量化", "如何量化地缘政治风险？")])
     assert 'class="kb-board"' in html
-    assert "如何量化地缘政治风险？" in html                        # stage charter question on column header
-    assert "已完成" in html and "阻塞" in html and "未完成" in html
-    assert "待验收" in html and "进行中" in html                 # all 5 statuses in header counts
-    assert 'class="kc-pill is-mod" title="所属模块">风险量化</span>' in html  # module pill displayed on cards
-    assert "extended-gpr</span>" in html                          # sub-unit tag distilled on card
-    assert "完成 240 国月度风险面板构建" in html                   # explicit content displayed
+    assert "如何量化地缘政治风险？" in html
+    assert "正式交付 1" in html and "探索已完成 1" in html
+    assert "计划要做 1" in html and "想过未落地 1" in html
+    assert 'class="kc-pill is-mod" title="所属模块">风险量化</span>' in html
+    assert "extended-gpr</span>" in html
+    assert "完成 240 国月度风险面板构建" in html
     assert 'href="../../outputs/risk_map.html"' in html
-    assert 'data-rel="outputs/risk_map.html"' in html             # auto-upgraded to /files/ under http://
+    assert 'data-rel="outputs/risk_map.html"' in html
     assert "风险热力图" in html
-    assert "调研：</span>已有 44 国基线" in html                  # event distillation fallback when no explicit content
-    assert 'href="https://example.com/doc"' in html               # URL evidence auto-promoted to deliverable link
-    assert 'data-tier="adr"' in html and 'data-tier="rfc"' in html
-    assert 'data-tier="spike"' in html and 'data-tier="archived"' in html
-    assert 'data-tf="adr"' in html and 'data-tf="spike"' in html  # top tier filter pills present
-    assert "kb-ext" not in html                                   # legacy scope=external column removed
+    assert "调研：</span>已有 44 国基线" in html
+    assert 'href="https://example.com/doc"' in html
+    assert 'data-quad="delivered"' in html and 'data-quad="spike_done"' in html
+    assert 'data-quad="planned"' in html and 'data-quad="shelved"' in html
+    assert 'data-qf="delivered"' in html and 'data-qf="shelved"' in html
+    assert 'id="kb-quad-board" hidden' in html
+    assert 'data-v="quadrant">按四象限' in html
     assert "复用结论" in html and "↩1" in html
-    assert "+ 新增模块" in html                                   # unified view always includes edit controls
+    assert "+ 新增模块" in html
 
 
-def test_legacy_status_normalization_and_detail_page():
+def test_legacy_status_and_tier_normalization():
     events = [
-        {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new", "title": "a", "unit": "u"},
-        {"ts": "2026-10-01T10:01", "by": "h", "task": "T-1", "type": "status", "state": "active"},
-        {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new", "title": "b", "unit": "u"},
-        {"ts": "2026-10-02T10:01", "by": "h", "task": "T-2", "type": "status", "state": "decided"},
-        {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new", "title": "c", "unit": "u",
+        {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new", "title": "a", "unit": "u", "tier": "spike"},
+        {"ts": "2026-10-01T10:01", "by": "h", "task": "T-1", "type": "status", "state": "in_progress", "assignee": "antigravity"},
+        {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new", "title": "b", "unit": "u", "tier": "rfc"},
+        {"ts": "2026-10-02T10:01", "by": "h", "task": "T-2", "type": "status", "state": "pending_review"},
+        {"ts": "2026-10-03T10:00", "by": "h", "task": "T-3", "type": "task.new", "title": "c", "unit": "u", "tier": "adr",
          "content": "详细内容", "deliverables": [{"label": "图表", "url": "outputs/chart.png"}]},
         {"ts": "2026-10-03T10:01", "by": "h", "task": "T-3", "type": "status", "state": "promoted"},
-        {"ts": "2026-10-04T10:00", "by": "h", "task": "T-4", "type": "task.new", "title": "d", "unit": "u"},
-        {"ts": "2026-10-04T10:01", "by": "h", "task": "T-4", "type": "status", "state": "dropped"},
+        {"ts": "2026-10-04T10:00", "by": "h", "task": "T-4", "type": "task.new", "title": "d", "unit": "u", "tier": "archived"},
+        {"ts": "2026-10-05T10:00", "by": "h", "task": "T-5", "type": "task.new", "title": "e", "unit": "u"},
+        {"ts": "2026-10-05T10:01", "by": "h", "task": "T-5", "type": "status", "state": "dropped"},
+        {"ts": "2026-10-06T10:00", "by": "h", "task": "T-6", "type": "task.new", "title": "f", "unit": "u"},
+        {"ts": "2026-10-06T10:01", "by": "h", "task": "T-6", "type": "status", "state": "blocked"},
     ]
     tasks = mod.build_tasks(events)
-    assert [tasks[f"T-{i}"]["status"] for i in range(1, 5)] == [
-        "in_progress", "pending_review", "done", "todo"
-    ]
+    assert mod.task_quadrant(tasks["T-1"]["status"], tasks["T-1"]["tier"]) == "planned"
+    assert mod.task_quadrant(tasks["T-2"]["status"], tasks["T-2"]["tier"]) == "spike_done"
+    assert mod.task_quadrant(tasks["T-3"]["status"], tasks["T-3"]["tier"]) == "delivered"
+    assert mod.task_quadrant(tasks["T-4"]["status"], tasks["T-4"]["tier"]) == "shelved"
+    assert mod.task_quadrant(tasks["T-5"]["status"], tasks["T-5"]["tier"]) == "shelved"
+    assert mod.task_quadrant(tasks["T-6"]["status"], tasks["T-6"]["tier"]) == "planned"
+
     detail = mod.task_page(tasks["T-3"], tasks, stages=[("u", "模块U")])
-    assert "模块U" in detail and "已完成" in detail
+    assert "模块U" in detail and "正式交付" in detail
     assert "详细内容" in detail
     assert 'href="../../outputs/chart.png"' in detail
     assert 'data-rel="outputs/chart.png"' in detail
@@ -396,9 +401,9 @@ def test_task_update_replay_and_tier_transitions():
         {"ts": "2026-10-01T10:00", "by": "h", "task": "T-1", "type": "task.new",
          "title": "原标题", "unit": "misc", "purpose": "原目标"},
         {"ts": "2026-10-01T11:00", "by": "h", "task": "T-1", "type": "task.update",
-         "title": "新标题", "unit": "1-risk/sub", "purpose": "新目标", "tier": "adr"},
+         "title": "新标题", "unit": "1-risk/sub", "purpose": "新目标", "tier": "deliverable"},
         {"ts": "2026-10-02T10:00", "by": "h", "task": "T-2", "type": "task.new",
-         "title": "目录整理", "unit": "docs/", "scope": "hidden"},  # legacy scope ignored on read
+         "title": "目录整理", "unit": "docs/"},
         {"ts": "2026-10-02T11:00", "by": "h", "task": "T-2", "type": "task.update",
          "tier": "archived"},
     ]
@@ -406,20 +411,14 @@ def test_task_update_replay_and_tier_transitions():
     assert tasks["T-1"]["title"] == "新标题"
     assert tasks["T-1"]["unit"] == "1-risk/sub"
     assert tasks["T-1"]["contract"]["purpose"] == "新目标"
-    assert tasks["T-1"]["tier"] == "adr"
-    assert tasks["T-2"]["tier"] == "archived"
+    assert tasks["T-1"]["tier"] == "deliverable"
+    assert tasks["T-2"]["tier"] == "spike"
+    assert tasks["T-2"]["status"] == "shelved"
 
     page = mod.index_page(tasks, [("1-risk", "风险量化")])
     assert "新标题" in page and "目录整理" in page
-    assert "进行中 1" in page                                     # header counts focus on adr + rfc
-    assert 'class="kc-chain"' not in page                         # task.update does not pollute card reasoning chain
-    assert "ADR 已定案 1" in page and "已退役 1" in page
-    assert 'id="kb-hidden"' not in page                           # legacy hidden panel removed
-
-    events.append({"ts": "2026-10-03T10:00", "by": "h", "task": "T-2",
-                   "type": "task.update", "tier": "rfc"})
-    restored = mod.build_tasks(events)
-    assert restored["T-2"]["tier"] == "rfc"
+    assert "计划要做 1" in page and "想过未落地 1" in page
+    assert 'class="kc-chain"' not in page
 
 
 def test_config_example_trivial_gate_blocks_housekeeping():
@@ -495,12 +494,11 @@ def test_editable_server_crud_roundtrip(tmp_path):
                 assert resp.status == 200
                 return json.loads(resp.read().decode("utf-8"))
 
-        # GET / returns unified board with 5 statuses
+        # GET / returns unified four-quadrant board
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
             page = resp.read().decode("utf-8")
         assert "+ 新增模块" in page and "数据基建" in page
-        assert "待验收" in page and "阻塞" in page
-        assert "js-move-col" not in page
+        assert "正式交付" in page and "想过未落地" in page
         assert '<div class="kb-head" draggable="true"' in page
 
         # GET /files/ serves local deliverable and blocks traversal
@@ -521,7 +519,7 @@ def test_editable_server_crud_roundtrip(tmp_path):
         created = post("/api/tasks", {
             "title": "新卡",
             "unit": "0-data",
-            "status": "pending_review",
+            "status": "planned",
             "content": "产出首版图表",
             "deliverables": [{"label": "可视化图表", "url": "outputs/chart.html"}],
         })
@@ -532,23 +530,23 @@ def test_editable_server_crud_roundtrip(tmp_path):
         post(f"/api/tasks/{tid}/update", {
             "title": "改名卡",
             "unit": "1-risk",
-            "status": "blocked",
-            "content": "等待数据源确认",
+            "status": "shelved",
+            "content": "暂缓探索",
             "deliverables": [{"label": "文档", "url": "https://example.com/spec"}],
-            "note": "挪列",
+            "note": "搁置",
         })
         tasks = mod.build_tasks(mod.load_events(root))
         assert tasks[tid]["title"] == "改名卡"
         assert tasks[tid]["unit"] == "1-risk"
-        assert tasks[tid]["status"] == "blocked"
-        assert tasks[tid]["content"] == "等待数据源确认"
+        assert tasks[tid]["status"] == "shelved"
+        assert tasks[tid]["content"] == "暂缓探索"
         assert tasks[tid]["deliverables"] == [{"label": "文档", "url": "https://example.com/spec"}]
 
-        # archive then promote to adr via UI API (human)
-        post(f"/api/tasks/{tid}/update", {"tier": "archived"})
-        assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "archived"
-        post(f"/api/tasks/{tid}/update", {"tier": "adr"})
-        assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "adr"
+        # promote to delivered (done + adr) via batch endpoint
+        batch_res = post("/api/tasks/batch", {"task_ids": [tid], "status": "done", "tier": "deliverable"})
+        assert batch_res["updated_ids"] == [tid]
+        t_after = mod.build_tasks(mod.load_events(root))[tid]
+        assert t_after["status"] == "done" and t_after["tier"] == "deliverable"
     finally:
         srv.shutdown()
         srv.server_close()
@@ -559,39 +557,42 @@ def test_tier_promotion_gate_projection_and_doctor(tmp_path, capsys):
     (repo / "docs" / "1-risk" / "spikes").mkdir(parents=True)
     root = repo / ".whylog"
 
-    # Default tier is spike
+    # Default tier is internal, status is planned
     mod.main(["--root", str(root), "add", "task", "--title", "探索新源", "--unit", "1-risk"])
     tid = mod.resolve_task_ref(root, "@last")
-    assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "spike"
+    t0 = mod.build_tasks(mod.load_events(root))[tid]
+    assert t0["tier"] == "spike" and t0["status"] == "planned"
 
     # Agent cannot promote to adr without --user-approved
     with pytest.raises(SystemExit) as exc:
-        mod.main(["--root", str(root), "add", "update", "--task", tid,
-                  "--tier", "adr", "--by", "claude-code"])
+        mod.main(["--root", str(root), "promote", tid, "--by", "claude-code"])
     assert "晋升权在用户" in str(exc.value)
 
-    # Agent succeeds with --user-approved
-    mod.main(["--root", str(root), "add", "update", "--task", tid,
-              "--tier", "adr", "--by", "claude-code", "--user-approved",
-              "--deliverable", "探索稿|docs/1-risk/spikes/demo.md"])
-    assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "adr"
+    # Agent completes internal card directly without --user-approved
+    mod.main(["--root", str(root), "done", tid, "--by", "claude-code", "--content", "内部完成"])
+    t1 = mod.build_tasks(mod.load_events(root))[tid]
+    assert t1["status"] == "done" and t1["tier"] == "spike"
 
-    # Automatic consolidated JSON snapshot written to .whylog/tasks.json (no Markdown projection)
+    # Agent promotes to adr with --user-approved
+    mod.main(["--root", str(root), "add", "update", "--task", tid,
+              "--tier", "deliverable", "--by", "claude-code", "--user-approved",
+              "--deliverable", "探索稿|docs/1-risk/spikes/demo.md"])
+    assert mod.build_tasks(mod.load_events(root))[tid]["tier"] == "deliverable"
+
+    # Automatic consolidated JSON snapshot written to .whylog/tasks.json
     snap_path = root / "tasks.json"
     assert snap_path.exists()
-    assert not (repo / "docs" / "DELIVERY_STATUS.md").exists()
     snap = json.loads(snap_path.read_text(encoding="utf-8"))
-    assert snap["schema_version"] == 1
-    assert snap["counts"]["by_tier"]["adr"] == 1
+    assert snap["schema_version"] == 2
+    assert snap["counts"]["by_quadrant"]["delivered"] == 1
     assert snap["tasks"][0]["id"] == tid
-    assert snap["tasks"][0]["tier"] == "adr"
-    assert snap["tasks"][0]["deliverables"][0]["url"] == "docs/1-risk/spikes/demo.md"
+    assert snap["tasks"][0]["quadrant"] == "delivered"
 
-    # delivery CLI outputs grouped tiers
+    # delivery CLI outputs grouped quadrants
     capsys.readouterr()
-    mod.main(["--root", str(root), "delivery", "--tier", "adr"])
+    mod.main(["--root", str(root), "delivery", "--quadrant", "delivered"])
     out = capsys.readouterr().out
-    assert "ADR · 已定案 (1)" in out and "探索新源" in out
+    assert "正式交付 (1)" in out and "探索新源" in out
 
     # doctor verifies structured snapshot and warns when an adr card links to a spikes/ path
     capsys.readouterr()
@@ -642,87 +643,57 @@ def test_card_content_skips_decision_prefix():
     assert "收紧入库范围" in html                                  # decision still available in reasoning chain
 
 
-def test_queue_lifecycle_claim_submit_approve_and_unclaim(tmp_path):
+def test_four_quadrant_complete_shelve_and_promote(tmp_path):
     root = tmp_path / "proj" / ".whylog"
     mod.append_event(root, {"ts": "2026-12-01T09:00", "by": "human", "task": "T-20261201-1",
-                            "type": "task.new", "title": "待办任务A", "unit": "0-data",
+                            "type": "task.new", "title": "计划任务A", "unit": "0-data",
                             "deliverables": [{"label": "旧文档", "url": "docs/old.md"}]})
-    mod.append_event(root, {"ts": "2026-12-01T09:01", "by": "human", "task": "T-20261201-1",
-                            "type": "status", "state": "todo"})
     mod.append_event(root, {"ts": "2026-12-01T09:02", "by": "human", "task": "T-20261201-2",
-                            "type": "task.new", "title": "已完成任务B", "unit": "1-risk"})
-    mod.append_event(root, {"ts": "2026-12-01T09:03", "by": "human", "task": "T-20261201-2",
-                            "type": "status", "state": "done"})
+                            "type": "task.new", "title": "想法B", "unit": "1-risk"})
 
-    # list todo & unassigned only
-    todos = mod.list_tasks(root, status="todo", unassigned_only=True)
-    assert [t["id"] for t in todos] == ["T-20261201-1"]
+    assert [t["id"] for t in mod.list_tasks(root, quadrant="planned")] == ["T-20261201-2", "T-20261201-1"]
 
-    # claim works, second agent rejected, same agent idempotent, force takeover works
-    claimed = mod.claim_task(root, "T-20261201-1", by="antigravity", note="开始处理")
-    assert claimed["status"] == "in_progress" and claimed["assignee"] == "antigravity"
-    with pytest.raises(ValueError, match="已被 antigravity 认领"):
-        mod.claim_task(root, "T-20261201-1", by="claude-code")
-    same = mod.claim_task(root, "T-20261201-1", by="antigravity")
-    assert same["assignee"] == "antigravity"
-    taken = mod.claim_task(root, "T-20261201-1", by="claude-code", force=True)
-    assert taken["assignee"] == "claude-code"
-
-    # unclaim releases back to blocked and clears assignee
-    unclaimed = mod.unclaim_task(root, "T-20261201-1", by="claude-code", state="blocked", note="缺权限")
-    assert unclaimed["status"] == "blocked" and unclaimed["assignee"] == ""
-
-    # re-claim and submit -> pending_review with union-merged deliverables (no trivial-gate failure)
-    mod.claim_task(root, "T-20261201-1", by="antigravity")
-    submitted = mod.submit_task(
+    # AI completes directly -> spike_done (no approval required)
+    done = mod.complete_task(
         root, "T-20261201-1", by="antigravity",
-        content="完成 UI 重构与结果验证",
+        content="完成验证",
         deliverables=[{"label": "报告", "url": "outputs/report.md"}],
-        note="请验收",
     )
-    assert submitted["status"] == "pending_review"
-    assert submitted["assignee"] == "antigravity"
-    assert [d["url"] for d in submitted["deliverables"]] == ["docs/old.md", "outputs/report.md"]
+    assert done["quadrant"] == "spike_done"
+    assert [d["url"] for d in done["deliverables"]] == ["docs/old.md", "outputs/report.md"]
 
-    # claiming pending_review or done is rejected without force
-    with pytest.raises(ValueError, match="待验收"):
-        mod.claim_task(root, "T-20261201-1", by="other")
-    with pytest.raises(ValueError, match="已完成"):
-        mod.claim_task(root, "T-20261201-2", by="other")
+    # Shelve idea B -> shelved
+    shelved = mod.shelve_task(root, "T-20261201-2", by="antigravity", note="暂不做")
+    assert shelved["quadrant"] == "shelved"
 
-    # approve requires human or user_approved=True
-    with pytest.raises(ValueError, match="验收权在用户"):
-        mod.approve_task(root, "T-20261201-1", by="antigravity", user_approved=False)
-    done = mod.approve_task(root, "T-20261201-1", by="human", note="通过")
-    assert done["status"] == "done"
+    # Promoting to ADR requires human or user_approved=True
+    with pytest.raises(ValueError, match="晋升权在用户"):
+        mod.update_task(root, "T-20261201-1", tier="deliverable", by="antigravity")
+    delivered = mod.update_task(root, "T-20261201-1", tier="deliverable", by="antigravity", user_approved=True)
+    assert delivered["quadrant"] == "delivered"
 
 
-def test_dual_view_kanban_status_board_and_review_controls():
+def test_dual_view_quadrant_board_and_quick_controls():
     events = [
         {"ts": "2026-12-01T10:00", "by": "human", "task": "T-1", "type": "task.new",
-         "title": "待认领卡", "unit": "0-data"},
-        {"ts": "2026-12-01T10:01", "by": "human", "task": "T-1", "type": "status", "state": "todo"},
+         "title": "计划卡", "unit": "0-data"},
         {"ts": "2026-12-01T10:02", "by": "human", "task": "T-2", "type": "task.new",
-         "title": "待验收卡", "unit": "0-data", "assignee": "antigravity"},
+         "title": "内部完成卡", "unit": "0-data"},
         {"ts": "2026-12-01T10:03", "by": "antigravity", "task": "T-2", "type": "status",
-         "state": "pending_review", "assignee": "antigravity"},
+         "state": "done"},
     ]
     tasks = mod.build_tasks(events)
     html = mod.index_page(tasks, [("0-data", "数据基建")])
     assert 'data-v="module">按模块' in html
-    assert 'data-v="status">按状态' in html
-    assert 'id="kb-status-board" hidden' in html
-    assert 'data-f="claimable">待认领' in html
-    assert 'class="kc-pill is-assignee" title="认领者">@antigravity</span>' in html
-    assert 'js-approve-task' in html and '✓ 验收通过' in html
-    assert 'js-reject-task' in html and '↩ 退回待办' in html
-    assert 'id="task-presets"' in html and '补录已完成' in html
-    assert 'id="task-assignee"' in html
+    assert 'data-v="quadrant">按四象限' in html
+    assert 'id="kb-quad-board" hidden' in html
+    assert 'js-quick-act' in html and '✓ 已落地' in html
+    assert '★ 设为对外交付' in html
+    assert 'id="task-presets"' in html and '想过未落地' in html
 
 
-def test_server_queue_api_endpoints(tmp_path):
+def test_server_batch_and_quadrant_api_endpoints(tmp_path):
     import threading
-    import urllib.error
     import urllib.request
 
     root = tmp_path / "proj" / ".whylog"
@@ -748,27 +719,12 @@ def test_server_queue_api_endpoints(tmp_path):
                 assert resp.status == 200
                 return json.loads(resp.read().decode("utf-8"))
 
-        # default status via /api/tasks is now todo
         tid = post("/api/tasks", {"title": "API任务", "unit": "0-data"})["id"]
-        assert get("/api/tasks?status=todo&unassigned=1")["tasks"][0]["id"] == tid
-        assert get(f"/api/tasks/{tid}")["task"]["status"] == "todo"
-
-        claimed = post(f"/api/tasks/{tid}/claim", {"by": "antigravity"})
-        assert claimed["task"]["status"] == "in_progress"
-        assert claimed["task"]["assignee"] == "antigravity"
-
-        submitted = post(f"/api/tasks/{tid}/submit", {
-            "by": "antigravity",
-            "content": "完成",
-            "deliverables": [{"label": "结果", "url": "outputs/r.md"}],
-        })
-        assert submitted["task"]["status"] == "pending_review"
-
-        unclaimed = post(f"/api/tasks/{tid}/unclaim", {"by": "human", "state": "todo"})
-        assert unclaimed["task"]["status"] == "todo" and unclaimed["task"]["assignee"] == ""
-
-        approved = post(f"/api/tasks/{tid}/approve", {"note": "LGTM"})
-        assert approved["task"]["status"] == "done"
+        assert get("/api/tasks?quadrant=planned")["tasks"][0]["id"] == tid
+        post(f"/api/tasks/{tid}/update", {"status": "done"})
+        assert get("/api/tasks?quadrant=spike_done")["tasks"][0]["id"] == tid
+        post("/api/tasks/batch", {"task_ids": [tid], "tier": "deliverable"})
+        assert get("/api/tasks?quadrant=delivered")["tasks"][0]["id"] == tid
     finally:
         srv.shutdown()
         srv.server_close()
@@ -803,7 +759,7 @@ def test_antigravity_hooks_and_doctor(tmp_path, capsys):
         out = json.loads(capsys.readouterr().out)
         assert "injectSteps" in out
         msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "待认领 1 项" in msg and "待认领项" in msg
+        assert "计划要做 1" in msg and "待认领项" in msg
 
         # stop hook: continuationActive guard returns {}
         tp = tmp_path / "agy.jsonl"
@@ -851,7 +807,7 @@ def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
     # 1. Create parent ADR task (by human)
     mod.main(["--root", str(root), "add", "task",
               "--title", "物理层国家风险量化", "--unit", "1-risk",
-              "--tier", "adr", "--by", "human",
+              "--tier", "deliverable", "--by", "human",
               "--deliverable", "主文档|docs/1-risk/methodology/00-mainline.md"])
     pid = mod.resolve_task_ref(root, "@last")
 
@@ -861,7 +817,7 @@ def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
                   "--title", "坏父卡", "--unit", "1-risk", "--parent", "T-99999999-9"])
     assert "invalid --parent" in str(exc.value)
 
-    # 2. Fork a spike child task via --parent
+    # 2. Fork an internal child task via --parent
     mod.main(["--root", str(root), "add", "task",
               "--title", "货流层冲击探索", "--unit", "1-risk",
               "--tier", "spike", "--parent", pid,
@@ -873,7 +829,7 @@ def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
         mod.main(["--root", str(root), "add", "update", "--task", cid, "--parent", cid])
     assert "invalid --parent" in str(exc.value)
 
-    # 3. Doctor detects cross-tier deliverable sharing (adr + spike on same file)
+    # 3. Doctor detects cross-tier deliverable sharing (adr + internal on same file)
     capsys.readouterr()
     mod.run_doctor(root, repo)
     doc_out = capsys.readouterr().out
@@ -887,28 +843,31 @@ def test_parent_fork_lineage_views_and_cross_tier_doctor(tmp_path, capsys):
     mod.run_doctor(root, repo)
     doc_out = capsys.readouterr().out
     assert "cross-tier deliverable sharing" not in doc_out
-    assert "deliverable isolation: no local file shared across adr/rfc/spike tiers" in doc_out
+    assert "deliverable isolation: no local file shared across deliverable/spike tiers" in doc_out
 
-    # 5. Verify board HTML, task detail HTML, and DELIVERY_STATUS.md lineage markers
+    # 5. Verify board HTML, task detail HTML, and JSON snapshot lineage markers
     tasks = mod.build_tasks(mod.load_events(root))
     summary = mod.task_summary_dict(tasks[pid], tasks, [("1-risk", "风险量化")])
     assert len(summary["children"]) == 1 and summary["children"][0]["id"] == cid
 
     idx_html = mod.index_page(tasks, [("1-risk", "风险量化")])
     assert f"↳ {pid}" in idx_html
-    assert "⎇ 衍生 1" in idx_html
+    assert "⎇ 子任务 1" in idx_html
     assert 'id="task-parent"' in idx_html
-    assert "#kb-status-board .kc-subdrawer{display:none}" in idx_html
-    assert '<details class="kc-subdrawer" data-has-spike="1">' in idx_html
-    assert f'class="kc-subrow tier-spike" data-sub-id="{cid}"' in idx_html
-    assert f'class="kb-ibtn js-edit-sub" data-id="{cid}"' in idx_html
-    assert f'class="kc-sub-add js-add-child" data-parent="{pid}" data-unit="1-risk"' in idx_html
+    assert 'id="task-drawer"' in idx_html
+    assert 'id="why-tasks-data"' in idx_html
+    assert "js-open-drawer" in idx_html
+    assert f'class="kc-pill is-parent js-open-parent" data-parent="{pid}"' in idx_html
     assert f'data-nested-in="{pid}"' in idx_html
+    m_data = re.search(r'<script type="application/json" id="why-tasks-data">(.*?)</script>', idx_html, re.S)
+    assert m_data
+    embedded = json.loads(m_data.group(1).replace(r"<\/", "</"))
+    assert cid in embedded[pid]["children_ids"]
 
     # Cross-module child keeps data-nested-in=""
     mod.main(["--root", str(root), "add", "task",
               "--title", "跨模块子任务", "--unit", "0-data",
-              "--tier", "rfc", "--parent", pid])
+              "--tier", "spike", "--parent", pid])
     cid_cross = mod.resolve_task_ref(root, "@last")
     tasks_cross = mod.build_tasks(mod.load_events(root))
     idx_cross = mod.index_page(tasks_cross, [("0-data", "数据基建"), ("1-risk", "风险量化")])
@@ -952,7 +911,7 @@ def test_server_api_parent_lineage_validation(tmp_path):
             with urllib.request.urlopen(req) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
-        pid = post("/api/tasks", {"title": "父任务", "unit": "1-risk", "tier": "adr"})["id"]
+        pid = post("/api/tasks", {"title": "父任务", "unit": "1-risk", "tier": "deliverable"})["id"]
         cid = post("/api/tasks", {"title": "子探索", "unit": "1-risk", "tier": "spike", "parent": pid})["id"]
         tasks = mod.build_tasks(mod.load_events(root))
         assert tasks[cid]["parent"] == pid
@@ -1067,6 +1026,49 @@ def test_relative_lag_immune_to_global_pause(tmp_path):
     items = {it["id"]: it for it in mod.list_tasks(whylog)}
     assert items["T-20260101-1"]["lag"] == {"behind_latest_days": 31, "newer_project_events": 5}
     assert "lag" not in items["T-20260201-1"]
+
+
+def test_contract_fields_update_done_and_render(tmp_path):
+    root = tmp_path / ".whylog"
+    root.mkdir(parents=True)
+    mod.main([
+        "--root", str(root), "add", "task",
+        "--title", "路径风险原型", "--unit", "3-optimization",
+        "--purpose", "纳入途中风险",
+        "--input", "国家风险面板",
+        "--action", "上偏矩罚项",
+        "--output", "风险评分原型",
+        "--state", "planned",
+    ])
+    tid = mod.resolve_task_ref(root, "@last")
+    mod.main([
+        "--root", str(root), "add", "update",
+        "--task", tid,
+        "--input", "国家风险面板与港口/咽喉映射",
+        "--action", "内环上偏矩罚项，外环共因去重",
+    ])
+    detail = mod.get_task_detail(root, tid)
+    assert detail["contract"]["purpose"] == "纳入途中风险"
+    assert detail["contract"]["input"] == "国家风险面板与港口/咽喉映射"
+    assert detail["contract"]["action"] == "内环上偏矩罚项，外环共因去重"
+    assert detail["contract"]["output"] == "风险评分原型"
+
+    mod.main([
+        "--root", str(root), "done", tid,
+        "--content", "已完成原型验证",
+        "--input", "国家月度风险面板与海空航线",
+        "--output", "候选路径风险评分与灵敏度对照",
+        "--deliverable", "方案文档|docs/rfc.md",
+    ])
+    after = mod.get_task_detail(root, tid)
+    assert after["quadrant"] == "spike_done"
+    assert after["contract"]["input"] == "国家月度风险面板与海空航线"
+    assert after["contract"]["output"] == "候选路径风险评分与灵敏度对照"
+    html = (root / "view" / f"{tid}.html").read_text(encoding="utf-8")
+    assert "输入" in html and "国家月度风险面板与海空航线" in html
+    assert "动作" in html and "内环上偏矩罚项，外环共因去重" in html
+    assert "输出" in html and "候选路径风险评分与灵敏度对照" in html
+
 
 
 
