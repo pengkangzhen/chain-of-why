@@ -8,7 +8,7 @@ receives an automatic commit after every add.
 
 Usage (repo root):
   uv run --no-sync python scripts/render_tasklog.py add task --title "..." --unit "..." [--parent ID]
-      [--tier {spike,rfc,adr,archived}] [--purpose ... --input ... --action ... --output ...]
+      [--state {todo,done}] [--purpose ... --input ... --action ... --output ...]
   uv run --no-sync python scripts/render_tasklog.py add obs     --task @last --text "..."
   uv run --no-sync python scripts/render_tasklog.py add finding --task @last --text "..." --kind {survey,cause,trial} [--evidence path]
   uv run --no-sync python scripts/render_tasklog.py add option  --task @last --opt-id A --text "..." [--effect ... --cost ...]
@@ -16,12 +16,14 @@ Usage (repo root):
       [--paper-line ... --system-line ... --supersedes TS --user-approved]
   uv run --no-sync python scripts/render_tasklog.py add impact  --task @last --text "..."
   uv run --no-sync python scripts/render_tasklog.py add link    --task @last --to ID --why "..."
-  uv run --no-sync python scripts/render_tasklog.py add status  --task @last --state {in_progress,pending_review,blocked,todo,done}
-      [--tier {spike,rfc,adr,archived}] [--note ... --method-doc doc#anchor]
+  uv run --no-sync python scripts/render_tasklog.py add status  --task @last --state {todo,done}
+      [--note ... --method-doc doc#anchor]
   uv run --no-sync python scripts/render_tasklog.py add note    --task @last --text "..."
-  uv run --no-sync python scripts/render_tasklog.py add update  --task @last [--title ... --unit ... --tier ... --purpose ... --content ... --deliverable "名称|路径或URL"]
+  uv run --no-sync python scripts/render_tasklog.py add update  --task @last [--title ... --unit ... --purpose ... --content ... --deliverable "名称|路径或URL"]
   uv run --no-sync python scripts/render_tasklog.py stage {ls,add,update,rm,reorder} ...
-  uv run --no-sync python scripts/render_tasklog.py delivery [--tier adr,rfc] [--json]
+  uv run --no-sync python scripts/render_tasklog.py ls [--status todo,done] [--unit ...] [--json]
+  uv run --no-sync python scripts/render_tasklog.py done <task> [--note ...] [--json]
+  uv run --no-sync python scripts/render_tasklog.py reopen <task> [--note ...] [--json]
   uv run --no-sync python scripts/render_tasklog.py render [--open]
   uv run --no-sync python scripts/render_tasklog.py serve [--host 127.0.0.1] [--port 8765] [--open]
   uv run --no-sync python scripts/render_tasklog.py brief    # print open tasks + RUNLOG drift (SessionStart hook)
@@ -50,57 +52,24 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-STATUSES = ("planned", "done", "shelved")
+STATUSES = ("todo", "done")
+DEFAULT_STATUS = "todo"
+STATUS_ORDER = ("todo", "done")
 STATUS_ZH = {
-    "planned": "计划做",
-    "done": "已落地",
-    "shelved": "想过未落地",
+    "todo": "待做",
+    "done": "已完成",
 }
-TIERS = ("deliverable", "spike")
-DEFAULT_TIER = "spike"
-TIER_ZH = {
-    "deliverable": "Deliverable · 对外交付",
-    "spike": "Spike · 内部探索",
+STATUS_SHORT_ZH = {
+    "todo": "待做",
+    "done": "已完成",
 }
-TIER_SHORT_ZH = {
-    "deliverable": "对外交付",
-    "spike": "Spike 探索",
+STATUS_SUB = {
+    "todo": "计划要做，尚未完成",
+    "done": "已完成",
 }
-QUADRANTS = ("delivered", "spike_done", "planned", "shelved")
-QUADRANT_ORDER = ("planned", "spike_done", "delivered", "shelved")
-QUADRANT_ZH = {
-    "delivered": "正式交付",
-    "spike_done": "探索已完成",
-    "planned": "计划要做",
-    "shelved": "想过未落地",
-}
-QUADRANT_SUB = {
-    "delivered": "已完成，对外正式交付（Deliverable）",
-    "spike_done": "已完成，内部探索留档（Spike）",
-    "planned": "明确要做，尚未落地",
-    "shelved": "聊过或调研过，暂未落地 / 搁置",
-}
-QUADRANT_DOT = {
-    "delivered": "#047857",
-    "spike_done": "#4f46e5",
-    "planned": "#64748b",
-    "shelved": "#d97706",
-}
-_LEGACY_STATUS = {
-    "todo": "planned",
-    "in_progress": "planned",
-    "active": "planned",
-    "blocked": "planned",
-    "pending_review": "done",
-    "decided": "done",
-    "promoted": "done",
-    "dropped": "shelved",
-}
-_LEGACY_TIER = {
-    "adr": "deliverable",
-    "rfc": "spike",
-    "internal": "spike",
-    "archived": "spike",
+STATUS_DOT = {
+    "todo": "#64748b",
+    "done": "#15803d",
 }
 _LINKABLE_EXTS = (
     ".html", ".htm", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".svg",
@@ -109,29 +78,10 @@ _LINKABLE_EXTS = (
 
 
 def _norm_status(state: str) -> str:
-    return _LEGACY_STATUS.get(state, state)
-
-
-def _norm_tier(raw: str | None, *, default: str = DEFAULT_TIER) -> str:
-    if raw is None or not str(raw).strip():
-        return default
-    t = str(raw).strip().lower()
-    t = _LEGACY_TIER.get(t, t)
-    if t not in TIERS:
-        raise ValueError(f"非法交付边界 tier：{raw}（可选：{', '.join(TIERS)}）")
-    return t
-
-
-def task_quadrant(status: str, tier: str) -> str:
-    st = _norm_status(status)
-    tr = _LEGACY_TIER.get(tier, tier)
-    if st == "shelved":
-        return "shelved"
-    if st == "planned":
-        return "planned"
-    if st == "done" and tr == "deliverable":
-        return "delivered"
-    return "spike_done"
+    s = str(state or "").strip().lower()
+    if s not in STATUSES:
+        raise ValueError(f"非法状态：{state}（可选：{', '.join(STATUSES)}）")
+    return s
 
 
 def _parse_deliverable(item) -> dict[str, str]:
@@ -213,15 +163,15 @@ KIND_ZH = {"survey": "调研", "cause": "原因", "trial": "实证"}
 
 # event type -> (required payload keys, optional payload keys); meta keys: ts/by/task/type
 SCHEMA = {
-    "task.new": (["title", "unit"], ["parent", "purpose", "input", "action", "output", "tier", "content", "deliverables"]),
-    "task.update": ([], ["title", "unit", "parent", "tier", "purpose", "input", "action", "output", "content", "deliverables"]),
+    "task.new": (["title", "unit"], ["parent", "purpose", "input", "action", "output", "content", "deliverables"]),
+    "task.update": ([], ["title", "unit", "parent", "purpose", "input", "action", "output", "content", "deliverables"]),
     "obs": (["text"], ["evidence"]),
     "finding": (["text"], ["evidence", "kind"]),
     "option": (["option_id", "text"], ["effect", "cost", "ref"]),
     "decision": (["chosen", "rationale"], ["paper_line", "system_line", "supersedes"]),
     "impact": (["text"], []),
     "link": (["to", "why"], []),
-    "status": (["state"], ["note", "method_doc", "tier"]),
+    "status": (["state"], ["note", "method_doc"]),
     "note": (["text"], []),
 }
 
@@ -258,11 +208,11 @@ def append_event(root: Path, ev: dict) -> None:
         raise SystemExit(f"[why] {ev['type']}: missing required {missing}")
     if ev["type"] == "task.update" and not any(
             k in ev and ev[k] is not None
-            for k in ("title", "unit", "parent", "tier", "purpose", "input", "action", "output", "content", "deliverables")):
-        raise SystemExit("[why] task.update: requires at least one of title/unit/parent/tier/purpose/input/action/output/content/deliverables")
-    if "tier" in ev and ev["tier"] is not None:
-        if str(ev["tier"]) not in TIERS:
-            raise SystemExit(f"[why] invalid tier {ev['tier']!r} (allowed: {', '.join(TIERS)})")
+            for k in ("title", "unit", "parent", "purpose", "input", "action", "output", "content", "deliverables")):
+        raise SystemExit("[why] task.update: requires at least one of title/unit/parent/purpose/input/action/output/content/deliverables")
+    if ev["type"] == "status":
+        if str(ev.get("state") or "") not in STATUSES:
+            raise SystemExit(f"[why] invalid status {ev.get('state')!r} (allowed: {', '.join(STATUSES)})")
     if "deliverables" in ev and ev["deliverables"] is not None:
         if not isinstance(ev["deliverables"], list):
             raise SystemExit("[why] deliverables must be a list")
@@ -308,40 +258,32 @@ def existing_options(events: list[dict], task_id: str) -> set[str]:
             if e["type"] == "option" and e.get("task") == task_id}
 
 def build_tasks(events: list[dict]) -> dict[str, dict]:
+    """Replay events into a single-axis 2-state task map ('todo' | 'done').
+    Legacy chain.jsonl ledgers normalize read-only: completed states
+    ('done', 'promoted', 'delivered', 'pending_review', 'decided') map to 'done';
+    everything else maps to 'todo'. Legacy 'tier'/'assignee' fields are ignored."""
     tasks: dict[str, dict] = {}
     for ev in events:
         t = ev.get("task")
         if ev["type"] == "task.new":
             delivs = [_parse_deliverable(d) for d in (ev.get("deliverables") or [])]
-            raw_tier = str(ev.get("tier") or "").strip().lower()
-            tier = _LEGACY_TIER.get(raw_tier, raw_tier) if raw_tier else DEFAULT_TIER
-            if tier not in TIERS:
-                tier = DEFAULT_TIER
-            init_status = "shelved" if raw_tier == "archived" else "planned"
             tasks[t] = {"id": t, "title": ev["title"], "unit": ev.get("unit", ""),
                         "parent": ev.get("parent"), "ts0": ev["ts"], "ts1": ev["ts"],
-                        "tier": tier,
                         "content": ev.get("content") or "",
                         "deliverables": delivs,
                         "contract": {k: ev.get(k) for k in ("purpose", "input", "action", "output")},
-                        "status": init_status, "events": []}
+                        "status": DEFAULT_STATUS, "events": []}
         task = tasks.get(t)
         if task is None:
             raise SystemExit(f"[why] event {ev.get('ts')} {ev['type']} -> unknown task {t}")
         task["events"].append(ev)
         task["ts1"] = max(task["ts1"], ev.get("ts", task["ts1"]))
         if ev["type"] == "status":
-            st = _norm_status(ev["state"])
-            raw_tier = str(ev.get("tier") or "").strip().lower()
-            if raw_tier == "archived":
-                task["tier"] = "spike"
-                if st != "done":
-                    st = "shelved"
-            elif raw_tier:
-                mapped = _LEGACY_TIER.get(raw_tier, raw_tier)
-                if mapped in TIERS:
-                    task["tier"] = mapped
-            task["status"] = st
+            raw_state = str(ev.get("state") or "").strip().lower()
+            if raw_state in ("done", "promoted", "delivered", "pending_review", "decided"):
+                task["status"] = "done"
+            else:
+                task["status"] = "todo"
         elif ev["type"] == "task.update":
             if ev.get("title"):
                 task["title"] = ev["title"]
@@ -349,14 +291,6 @@ def build_tasks(events: list[dict]) -> dict[str, dict]:
                 task["unit"] = ev["unit"]
             if "parent" in ev and ev["parent"] is not None:
                 task["parent"] = str(ev["parent"]).strip() or None
-            raw_tier = str(ev.get("tier") or "").strip().lower()
-            if raw_tier == "archived":
-                task["tier"] = "spike"
-                task["status"] = "shelved"
-            elif raw_tier:
-                mapped = _LEGACY_TIER.get(raw_tier, raw_tier)
-                if mapped in TIERS:
-                    task["tier"] = mapped
             for ck in ("purpose", "input", "action", "output"):
                 if ck in ev and ev[ck] is not None:
                     task["contract"][ck] = ev[ck]
@@ -473,10 +407,9 @@ def _compute_task_drift(
     repo: Path | None,
     dirty_paths: set[str] | None = None,
 ) -> list[dict]:
-    if repo is None or task.get("status") == "shelved":
+    if repo is None:
         return []
     card_epoch = _parse_ts_epoch(task.get("ts1") or "")
-    is_done = task.get("status") == "done"
     is_git = (repo / ".git").exists()
     repo_resolved = repo.resolve()
     drifts: list[dict] = []
@@ -484,19 +417,19 @@ def _compute_task_drift(
         rel = _normalize_local_deliverable_path(str(d.get("url") or ""))
         if not rel:
             continue
-        p = Path(rel)
-        if p.is_absolute():
-            full = p
+        p_rel = Path(rel)
+        if p_rel.is_absolute():
+            full = p_rel
         else:
             try:
-                full = (repo_resolved / p).resolve()
+                full = (repo_resolved / p_rel).resolve()
                 full.relative_to(repo_resolved)
             except (OSError, ValueError):
                 continue
         if not full.exists():
             drifts.append({"path": rel, "kind": "missing"})
             continue
-        if is_done or card_epoch is None:
+        if card_epoch is None:
             continue
         try:
             mtime = full.stat().st_mtime
@@ -516,32 +449,6 @@ def _compute_task_drift(
     return drifts
 
 
-def _compute_task_lag(task: dict, tasks: dict, latest_ts: str | None) -> dict | None:
-    if task.get("status") != "planned":
-        return None
-    if not latest_ts:
-        return None
-    card_ts = task.get("ts1") or ""
-    card_epoch = _parse_ts_epoch(card_ts)
-    latest_epoch = _parse_ts_epoch(latest_ts)
-    if card_epoch is None or latest_epoch is None:
-        return None
-    behind_days = int((latest_epoch - card_epoch) // 86400)
-    if behind_days < LAG_DAYS_THRESHOLD:
-        return None
-    tid = task["id"]
-    newer_events = sum(
-        1
-        for other_id, other in tasks.items()
-        if other_id != tid
-        for ev in other["events"]
-        if str(ev.get("ts") or "") > card_ts
-    )
-    if newer_events < LAG_EVENTS_THRESHOLD:
-        return None
-    return {"behind_latest_days": behind_days, "newer_project_events": newer_events}
-
-
 def task_summary_dict(
     task: dict,
     tasks: dict,
@@ -550,21 +457,14 @@ def task_summary_dict(
     include_events: bool = False,
     repo: Path | None = None,
     dirty_paths: set[str] | None = None,
-    latest_ts: str | None = None,
 ) -> dict:
     tid = task["id"]
     st = task["status"]
-    tier = task.get("tier") or DEFAULT_TIER
-    quad = task_quadrant(st, tier)
     out: dict = {
         "id": tid,
         "title": task["title"],
         "status": st,
         "status_zh": STATUS_ZH.get(st, st),
-        "tier": tier,
-        "tier_zh": TIER_ZH.get(tier, tier),
-        "quadrant": quad,
-        "quadrant_zh": QUADRANT_ZH.get(quad, quad),
         "unit": task["unit"],
         "module": _module_label(task, stages),
         "content": task.get("content") or "",
@@ -576,13 +476,7 @@ def task_summary_dict(
         "ts1": task["ts1"],
         "parent": task.get("parent"),
         "children": [
-            {
-                "id": sub["id"],
-                "title": sub["title"],
-                "tier": sub.get("tier") or DEFAULT_TIER,
-                "status": sub["status"],
-                "quadrant": task_quadrant(sub["status"], sub.get("tier") or DEFAULT_TIER),
-            }
+            {"id": sub["id"], "title": sub["title"], "status": sub["status"]}
             for sub in sorted(tasks.values(), key=lambda x: (x["ts1"], x["id"]), reverse=True)
             if sub.get("parent") == tid
         ],
@@ -604,54 +498,15 @@ def task_summary_dict(
         drift = _compute_task_drift(task, repo, dirty_paths)
         if drift:
             out["drift"] = drift
-    if latest_ts is not None:
-        lag = _compute_task_lag(task, tasks, latest_ts)
-        if lag:
-            out["lag"] = lag
     return out
 
 
-def list_tasks(
-    root: Path,
-    *,
-    quadrant: str | None = None,
-    status: str | None = None,
-    tier: str | None = None,
-    unit: str | None = None,
-    include_done: bool = True,
-    include_shelved: bool = True,
-) -> list[dict]:
+def list_tasks(root: Path, *, status: str | None = None, unit: str | None = None) -> list[dict]:
     tasks = build_tasks(load_events(root))
     stages = load_stages(_repo_for(root))
-    wanted_quads: set[str] | None = None
-    if quadrant:
-        wanted_quads = set()
-        for raw_q in str(quadrant).split(","):
-            qv = raw_q.strip().lower()
-            if not qv:
-                continue
-            if qv not in QUADRANTS:
-                raise ValueError(f"非法象限 quadrant：{raw_q.strip()}（可选：{', '.join(QUADRANTS)}）")
-            wanted_quads.add(qv)
-    wanted_statuses: set[str] | None = None
+    wanted_statuses = None
     if status:
-        wanted_statuses = set()
-        for raw_s in str(status).split(","):
-            s = _norm_status(raw_s.strip())
-            if not s:
-                continue
-            if s not in STATUSES:
-                raise ValueError(f"非法状态：{raw_s.strip()}（可选：{', '.join(STATUSES)}）")
-            wanted_statuses.add(s)
-    wanted_tiers: set[str] | None = None
-    if tier:
-        wanted_tiers = set()
-        for raw_t in str(tier).split(","):
-            t_val = raw_t.strip().lower()
-            if not t_val:
-                continue
-            t_val = _norm_tier(t_val)
-            wanted_tiers.add(t_val)
+        wanted_statuses = {_norm_status(raw_s.strip()) for raw_s in str(status).split(",") if raw_s.strip()}
     unit_prefix = ""
     if unit:
         u = str(unit).strip()
@@ -660,20 +515,8 @@ def list_tasks(
         unit_prefix = u.strip("/")
     out = []
     for t in tasks.values():
-        t_tier = t.get("tier") or DEFAULT_TIER
-        t_quad = task_quadrant(t["status"], t_tier)
-        if wanted_quads is not None and t_quad not in wanted_quads:
+        if wanted_statuses is not None and t["status"] not in wanted_statuses:
             continue
-        if wanted_tiers is not None and t_tier not in wanted_tiers:
-            continue
-        if wanted_statuses is not None:
-            if t["status"] not in wanted_statuses:
-                continue
-        else:
-            if not include_done and t["status"] == "done":
-                continue
-            if not include_shelved and t["status"] == "shelved":
-                continue
         if unit_prefix:
             tu = t["unit"]
             if tu.startswith("docs/"):
@@ -685,11 +528,7 @@ def list_tasks(
     out.sort(key=lambda t: (t["ts1"], t["id"]), reverse=True)
     repo = _repo_for(root)
     dirty_paths = _git_dirty_paths(repo)
-    latest_ts = max((t["ts1"] for t in tasks.values() if t.get("ts1")), default=None)
-    return [
-        task_summary_dict(t, tasks, stages, repo=repo, dirty_paths=dirty_paths, latest_ts=latest_ts)
-        for t in out
-    ]
+    return [task_summary_dict(t, tasks, stages, repo=repo, dirty_paths=dirty_paths) for t in out]
 
 
 def get_task_detail(root: Path, task_id: str) -> dict:
@@ -700,131 +539,15 @@ def get_task_detail(root: Path, task_id: str) -> dict:
     repo = _repo_for(root)
     stages = load_stages(repo)
     dirty_paths = _git_dirty_paths(repo)
-    latest_ts = max((t["ts1"] for t in tasks.values() if t.get("ts1")), default=None)
-    return task_summary_dict(
-        tasks[resolved],
-        tasks,
-        stages,
-        include_events=True,
-        repo=repo,
-        dirty_paths=dirty_paths,
-        latest_ts=latest_ts,
-    )
-
-
-def complete_task(
-    root: Path,
-    task_id: str,
-    *,
-    by: str = "antigravity",
-    content: str = "",
-    deliverables: list | None = None,
-    contract: dict | None = None,
-    note: str = "",
-    tier: str | None = None,
-    user_approved: bool = False,
-) -> dict:
-    """Mark a task done immediately. Default internal tasks need no human approval;
-    only promoting to tier='deliverable' (external delivery) requires user_approved=True."""
-    by = str(by or "").strip() or "antigravity"
-    norm_tier: str | None = None
-    if tier is not None and str(tier).strip():
-        norm_tier = _norm_tier(str(tier).strip())
-        if norm_tier == "deliverable" and by != "human" and not user_approved:
-            raise ValueError("晋升权在用户：agent 设为对外交付（tier=deliverable）须 user_approved=True；默认内部探索（spike）免审批可直接完成")
-    lock = _acquire_add_lock(root)
-    try:
-        resolved = resolve_task_ref(root, task_id)
-        tasks = build_tasks(load_events(root))
-        if resolved not in tasks:
-            raise ValueError(f"未知任务：{resolved}")
-        task = tasks[resolved]
-        ts = now_ts()
-        upd: dict = {}
-        if content and str(content).strip():
-            upd["content"] = str(content).strip()
-        if deliverables:
-            upd["deliverables"] = _merge_deliverables(task.get("deliverables") or [], deliverables)
-        if contract:
-            for ck in ("purpose", "input", "action", "output"):
-                val = contract.get(ck)
-                if val is not None and str(val).strip():
-                    upd[ck] = str(val).strip()
-        if norm_tier is not None and norm_tier != (task.get("tier") or DEFAULT_TIER):
-            if task.get("tier") == "deliverable" and norm_tier != "deliverable" and by != "human" and not user_approved:
-                raise ValueError("降级权在用户：agent 将对外交付项（Deliverable） 降为 Spike须 user_approved=True")
-            upd["tier"] = norm_tier
-        if upd:
-            append_event(root, {"ts": ts, "by": by, "task": resolved, "type": "task.update", **upd})
-        ev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status", "state": "done"}
-        if note.strip():
-            ev["note"] = note.strip()
-        append_event(root, ev)
-        render_views(root)
-        inner_git_commit(root, f"done {resolved}")
-        _update_runlog_marker(_repo_for(root), root)
-        return get_task_detail(root, resolved)
-    finally:
-        lock.unlink(missing_ok=True)
-
-
-def shelve_task(
-    root: Path,
-    task_id: str,
-    *,
-    by: str = "antigravity",
-    note: str = "",
-    content: str = "",
-    user_approved: bool = False,
-) -> dict:
-    """Move an idea/task to 'shelved' (想过未落地)."""
-    by = str(by or "").strip() or "antigravity"
-    lock = _acquire_add_lock(root)
-    try:
-        resolved = resolve_task_ref(root, task_id)
-        tasks = build_tasks(load_events(root))
-        if resolved not in tasks:
-            raise ValueError(f"未知任务：{resolved}")
-        task = tasks[resolved]
-        if (task.get("tier") or DEFAULT_TIER) == "deliverable" and by != "human" and not user_approved:
-            raise ValueError("搁置对外交付项（Deliverable） 须 user_approved=True（见证用户已明确确认）")
-        ts = now_ts()
-        upd: dict = {}
-        if content and str(content).strip():
-            upd["content"] = str(content).strip()
-        if (task.get("tier") or DEFAULT_TIER) == "deliverable":
-            upd["tier"] = "spike"
-        if upd:
-            append_event(root, {"ts": ts, "by": by, "task": resolved, "type": "task.update", **upd})
-        ev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status", "state": "shelved"}
-        if note.strip():
-            ev["note"] = note.strip()
-        append_event(root, ev)
-        render_views(root)
-        inner_git_commit(root, f"shelve {resolved}")
-        _update_runlog_marker(_repo_for(root), root)
-        return get_task_detail(root, resolved)
-    finally:
-        lock.unlink(missing_ok=True)
+    return task_summary_dict(tasks[resolved], tasks, stages, include_events=True, repo=repo, dirty_paths=dirty_paths)
 
 
 def update_task(
-    root: Path,
-    task_id: str,
-    *,
-    status: str | None = None,
-    tier: str | None = None,
-    title: str | None = None,
-    unit: str | None = None,
-    parent: str | None = None,
-    content: str | None = None,
-    deliverables: list | None = None,
-    contract: dict | None = None,
-    note: str = "",
+    root: Path, task_id: str, *, status: str | None = None, title: str | None = None,
+    unit: str | None = None, parent: str | None = None, content: str | None = None,
+    deliverables: list | None = None, contract: dict | None = None, note: str = "",
     by: str = "human",
-    user_approved: bool = False,
 ) -> dict:
-    """Unified single-task update used by HTTP API and MCP why_update_task."""
     by = str(by or "").strip() or "human"
     lock = _acquire_add_lock(root)
     try:
@@ -833,7 +556,7 @@ def update_task(
         if resolved not in tasks:
             raise ValueError(f"未知任务：{resolved}")
         task = tasks[resolved]
-        cur_tier = task.get("tier") or DEFAULT_TIER
+        cur_status = task["status"]
         ts = now_ts()
         upd: dict = {}
         if title is not None:
@@ -852,16 +575,6 @@ def update_task(
                 raise ValueError(f"非法父任务：{par}（必须为已存在的其他任务 ID）")
             if par != (task.get("parent") or ""):
                 upd["parent"] = par
-        norm_tier: str | None = None
-        if tier is not None and str(tier).strip():
-            norm_tier = _norm_tier(str(tier).strip())
-            if by != "human" and not user_approved:
-                if norm_tier == "deliverable" and cur_tier != "deliverable":
-                    raise ValueError("晋升权在用户：agent 晋升为对外交付（tier=deliverable）须 user_approved=True")
-                if cur_tier == "deliverable" and norm_tier != "deliverable":
-                    raise ValueError("降级权在用户：agent 将对外交付项（Deliverable） 降级为 Spike 探索须 user_approved=True")
-            if norm_tier != cur_tier:
-                upd["tier"] = norm_tier
         if contract:
             for ck in ("purpose", "input", "action", "output"):
                 if ck in contract and contract[ck] is not None:
@@ -878,20 +591,12 @@ def update_task(
             norm_delivs = [_parse_deliverable(d) for d in deliverables]
             if norm_delivs != (task.get("deliverables") or []):
                 upd["deliverables"] = norm_delivs
-
-        norm_status: str | None = None
-        if status is not None and str(status).strip():
-            norm_status = _norm_status(str(status).strip())
-            if norm_status not in STATUSES:
-                raise ValueError(f"非法状态：{status}（可选：{', '.join(STATUSES)}）")
-            if norm_status == "shelved" and cur_tier == "deliverable" and by != "human" and not user_approved:
-                raise ValueError("搁置对外交付项（Deliverable） 须 user_approved=True（见证用户已明确确认）")
-
+        norm_status = _norm_status(str(status).strip()) if status is not None and str(status).strip() else None
         clean_note = str(note or "").strip()
         if upd:
             append_event(root, {"ts": ts, "by": by, "task": resolved, "type": "task.update", **upd})
         status_written = False
-        if norm_status is not None and norm_status != task["status"]:
+        if norm_status is not None and norm_status != cur_status:
             sev: dict = {"ts": ts, "by": by, "task": resolved, "type": "status", "state": norm_status}
             if clean_note:
                 sev["note"] = clean_note
@@ -909,45 +614,19 @@ def update_task(
 
 
 def batch_update_tasks(
-    root: Path,
-    task_ids: list[str],
-    *,
-    status: str | None = None,
-    tier: str | None = None,
-    note: str = "",
-    by: str = "human",
-    user_approved: bool = False,
+    root: Path, task_ids: list[str], *, status: str | None = None,
+    note: str = "", by: str = "human",
 ) -> list[str]:
     by = str(by or "").strip() or "human"
     if not isinstance(task_ids, list) or not task_ids:
         raise ValueError("task_ids 必须是非空列表")
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for raw_id in task_ids:
-        s = str(raw_id or "").strip()
-        if s and s not in seen:
-            seen.add(s)
-            deduped.append(s)
+    deduped = list(dict.fromkeys(str(r or "").strip() for r in task_ids if str(r or "").strip()))
     if not deduped:
         raise ValueError("task_ids 不能为空")
-
-    norm_status: str | None = None
-    if status is not None and str(status).strip():
-        norm_status = _norm_status(str(status).strip())
-        if norm_status not in STATUSES:
-            raise ValueError(f"非法状态：{status}")
-
-    norm_tier: str | None = None
-    if tier is not None and str(tier).strip():
-        norm_tier = _norm_tier(str(tier).strip())
-
+    norm_status = _norm_status(str(status).strip()) if status is not None and str(status).strip() else None
     clean_note = str(note or "").strip()
-    if norm_status is None and norm_tier is None and not clean_note:
-        raise ValueError("status、tier、note 至少需提供一项")
-
-    if by != "human" and not user_approved and norm_tier == "deliverable":
-        raise ValueError("晋升权在用户：agent 批量晋升为对外交付（tier=deliverable）须 user_approved=True（见证用户已明确拍板）")
-
+    if norm_status is None and not clean_note:
+        raise ValueError("status、note 至少需提供一项")
     lock = _acquire_add_lock(root)
     try:
         tasks = build_tasks(load_events(root))
@@ -958,38 +637,22 @@ def batch_update_tasks(
                 raise ValueError(f"未知任务：{tid}")
             if tid not in resolved_ids:
                 resolved_ids.append(tid)
-
-        if by != "human" and not user_approved:
-            for tid in resolved_ids:
-                cur_tier = tasks[tid].get("tier") or DEFAULT_TIER
-                if cur_tier == "deliverable":
-                    if norm_tier is not None and norm_tier != "deliverable":
-                        raise ValueError(f"降级权在用户：agent 将对外交付项（Deliverable）（{tid}）降级为 Spike 探索须 user_approved=True")
-                    if norm_status == "shelved":
-                        raise ValueError(f"搁置对外交付项（Deliverable）（{tid}）须 user_approved=True")
-
         ts = now_ts()
         updated_ids: list[str] = []
         for tid in resolved_ids:
             task = tasks[tid]
             changed = False
-            if norm_tier is not None and norm_tier != (task.get("tier") or DEFAULT_TIER):
-                append_event(root, {"ts": ts, "by": by, "task": tid, "type": "task.update", "tier": norm_tier})
-                changed = True
-            status_written = False
             if norm_status is not None and norm_status != task["status"]:
                 sev: dict = {"ts": ts, "by": by, "task": tid, "type": "status", "state": norm_status}
                 if clean_note:
                     sev["note"] = clean_note
                 append_event(root, sev)
-                status_written = True
                 changed = True
-            if clean_note and not status_written:
+            elif clean_note:
                 append_event(root, {"ts": ts, "by": by, "task": tid, "type": "note", "text": clean_note})
                 changed = True
             if changed:
                 updated_ids.append(tid)
-
         if updated_ids:
             render_views(root)
             inner_git_commit(root, f"batch update {len(updated_ids)} tasks")
@@ -1000,19 +663,12 @@ def batch_update_tasks(
 
 
 def log_task_event(
-    root: Path,
-    task_id: str,
-    ev_type: str,
-    payload: dict,
-    *,
-    by: str = "antigravity",
-    ts: str | None = None,
-    raw: bool = False,
-    user_approved: bool = False,
+    root: Path, task_id: str, ev_type: str, payload: dict, *,
+    by: str = "antigravity", ts: str | None = None, raw: bool = False, user_approved: bool = False,
 ) -> dict:
     allowed_types = {"obs", "finding", "option", "decision", "impact", "link", "note", "update"}
     if ev_type not in allowed_types:
-        raise ValueError(f"不支持的事件类型：{ev_type}（可选：{', '.join(sorted(allowed_types))}）")
+        raise ValueError(f"不支持的事件类型：{ev_type}")
     lock = _acquire_add_lock(root)
     try:
         events = load_events(root)
@@ -1021,12 +677,11 @@ def log_task_event(
         if resolved not in known:
             raise ValueError(f"未知任务：{resolved}")
         schema_type = "task.update" if ev_type == "update" else ev_type
-        ev: dict = {"ts": norm_ts(ts), "by": str(by or "antigravity").strip(),
-                    "task": resolved, "type": schema_type}
+        ev: dict = {"ts": norm_ts(ts), "by": str(by or "antigravity").strip(), "task": resolved, "type": schema_type}
         for k in PAYLOAD_KEYS[ev_type]:
             if k in payload and payload[k] is not None:
                 v = payload[k]
-                if v != "" or (ev_type == "update" and k in ("unit", "parent", "purpose", "input", "action", "output", "content", "assignee")):
+                if v != "" or (ev_type == "update" and k in ("unit", "parent", "purpose", "input", "action", "output", "content")):
                     ev[k] = v
         if ev_type == "update" and "deliverables" in payload and payload["deliverables"] is not None:
             if not isinstance(payload["deliverables"], list):
@@ -1035,7 +690,7 @@ def log_task_event(
         if ev_type == "update" and "parent" in ev:
             p_val = str(ev["parent"]).strip()
             if p_val and (p_val == resolved or p_val not in known):
-                raise ValueError(f"非法父任务：{p_val}（必须为已存在的其他任务 ID）")
+                raise ValueError(f"非法父任务：{p_val}")
         if ev_type == "link" and ev.get("to") not in known:
             raise ValueError(f"link target {ev.get('to')} does not exist")
         if ev_type == "decision":
@@ -1080,24 +735,17 @@ h1{font-size:21px;margin:4px 0 8px} h2{font-size:14px;margin:24px 0 10px;color:v
 a{color:var(--blue);text-decoration:none} a:hover{text-decoration:underline}
 .meta{color:var(--muted);font-size:12.5px}
 .chip{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11.5px;font-weight:600}
-.c-planned{background:#f1f5f9;color:#475569} .c-done{background:#dcfce7;color:#15803d}
-.c-shelved{background:#fef3c7;color:#b45309}
-.q-pill{display:inline-block;padding:1px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.02em}
-.q-delivered{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
-.q-spike_done{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}
-.q-planned{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}
-.q-shelved{background:#fffbeb;color:#b45309;border:1px solid #fde68a}
-.tier-pill{display:inline-block;padding:1px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.02em}
-.tier-deliverable{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
-.tier-spike{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}
-.qchips{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
-.qch{border:1px solid var(--line);background:#fff;border-radius:999px;padding:2px 10px;
+.c-todo{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}
+.c-done{background:#f0fdf4;color:#15803d;border:1px solid #bbf7d0}
+.st-pill{display:inline-block;padding:1px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:.02em}
+.st-todo{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}
+.st-done{background:#f0fdf4;color:#15803d;border:1px solid #bbf7d0}
+.schips{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.sch{border:1px solid var(--line);background:#fff;border-radius:999px;padding:2px 10px;
 font-size:12px;cursor:pointer;color:var(--muted);font-weight:500;transition:border-color .12s,background .12s}
-.qch:hover{border-color:var(--muted);color:var(--ink)}
-.qch.on[data-qf="delivered"]{background:#047857;color:#fff;border-color:#047857}
-.qch.on[data-qf="spike_done"]{background:#4f46e5;color:#fff;border-color:#4f46e5}
-.qch.on[data-qf="planned"]{background:#475569;color:#fff;border-color:#475569}
-.qch.on[data-qf="shelved"]{background:#d97706;color:#fff;border-color:#d97706}
+.sch:hover{border-color:var(--muted);color:var(--ink)}
+.sch.on[data-sf="todo"]{background:#64748b;color:#fff;border-color:#64748b}
+.sch.on[data-sf="done"]{background:#15803d;color:#fff;border-color:#15803d}
 .bar-sep{width:1px;height:18px;background:var(--line);flex:none}
 /* ---- filter bar ---- */
 .bar{position:sticky;top:0;z-index:5;display:flex;gap:8px;align-items:center;flex-wrap:wrap;
@@ -1122,7 +770,7 @@ border:1px solid transparent;background:transparent;color:var(--muted);font-size
 .kb-board{display:flex;gap:14px;align-items:flex-start;overflow-x:auto;padding-bottom:16px}
 .kb-board[hidden]{display:none}
 .kb-col{flex:0 0 316px;min-width:300px;background:#eff1f5;border-radius:12px;padding:10px 10px 12px}
-.kb-col[data-kind="quadrant"]{flex:1 1 280px;min-width:270px}
+.kb-col[data-kind="status"]{flex:1 1 360px;min-width:300px}
 .kb-board.kb-hide-empty .kb-col.is-empty{display:none}
 .view-seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#f8fafc;flex:none}
 .vseg{border:none;background:transparent;color:var(--muted);padding:3px 10px;font-size:12px;cursor:pointer;font-weight:500}
@@ -1214,10 +862,8 @@ text-decoration:none;font-family:inherit}
 padding:11px 12px;display:flex;flex-direction:column;gap:6px;cursor:pointer;
 box-shadow:0 1px 2px rgba(15,23,42,.03);transition:border-color .14s,box-shadow .14s}
 .td-subcard:hover{border-color:#cbd5e1;box-shadow:0 3px 10px rgba(15,23,42,.07)}
-.td-subcard.q-delivered{border-left-color:#047857}
-.td-subcard.q-spike_done{border-left-color:#4f46e5}
-.td-subcard.q-planned{border-left-color:#64748b}
-.td-subcard.q-shelved{border-left-color:#d97706}
+.td-subcard.st-todo{border-left-color:#64748b}
+.td-subcard.st-done{border-left-color:#15803d}
 .td-sub-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
 .td-sub-title{font-size:13.5px;font-weight:600;color:var(--ink);line-height:1.4;word-break:break-word}
 .td-sub-desc{margin:0;font-size:12px;line-height:1.5;color:#475569;display:-webkit-box;
@@ -1365,56 +1011,54 @@ padding:6px 9px;font:inherit;font-size:13px;color:var(--ink);background:#fff}
 .deliv-list{display:flex;flex-wrap:wrap;gap:8px}
 """
 
-STATUS_DOT = {
-    "planned": "#64748b",
-    "done": "#15803d",
-    "shelved": "#d97706",
-}
+def _quick_action_buttons_html(st: str) -> str:
+    if st == "done":
+        return '<div class="kc-quick"><button type="button" class="kc-qbtn is-replan js-quick-act" data-act="todo">↩ 退回待做</button></div>'
+    return '<div class="kc-quick"><button type="button" class="kc-qbtn is-adr js-quick-act" data-act="done">✓ 标为已完成</button></div>'
 
 
 def _task_content_html(task: dict) -> str:
-    """Explicit content if set; otherwise distill from latest finding / obs / purpose."""
     content = (task.get("content") or "").strip()
     if content:
-        return f'<p class="kc-sum" title="{esc(content)}">{esc(content)}</p>'
+        short = content[:220] + ("…" if len(content) > 220 else "")
+        return f'<p class="kc-sum" title="{esc(content)}">{esc(short)}</p>'
     finds = [e for e in task["events"] if e["type"] == "finding"]
     if finds:
-        f = finds[-1]
-        k = KIND_ZH.get(f.get("kind"), "")
-        prefix = f'<span class="kc-kind-mark">{esc(k)}：</span>' if k else ""
-        return f'<p class="kc-sum" title="{esc(f["text"])}">{prefix}{esc(f["text"])}</p>'
+        e = finds[-1]
+        tx = str(e.get("text") or "")
+        k = KIND_ZH.get(e.get("kind"), "发现")
+        return f'<p class="kc-sum" title="{esc(tx)}"><span class="kc-kind-mark">{esc(k)}：</span>{esc(tx[:200])}</p>'
     obs = [e for e in task["events"] if e["type"] == "obs"]
     if obs:
-        tx = obs[-1]["text"]
-        return f'<p class="kc-sum" title="{esc(tx)}">{esc(tx)}</p>'
-    pur = task["contract"].get("purpose") or ""
+        tx = str(obs[-1].get("text") or "")
+        return f'<p class="kc-sum" title="{esc(tx)}">{esc(tx[:200])}</p>'
+    pur = str(task["contract"].get("purpose") or "").strip()
     if pur:
-        return f'<p class="kc-sum" title="{esc(pur)}">{esc(pur)}</p>'
-    return '<p class="kc-sum is-empty">暂无内容</p>'
+        return f'<p class="kc-sum" title="{esc(pur)}">{esc(pur[:200])}</p>'
+    return '<p class="kc-sum is-empty">（暂无摘要）</p>'
 
 
 def _module_label(task: dict, stages: list) -> str:
-    u = task["unit"][len("docs/"):] if task["unit"].startswith("docs/") else task["unit"]
-    head = u.split("/", 1)[0].strip()
-    if stages:
-        for r in stages:
-            if str(r[0]) == head:
-                return str(r[1])
-        return "未分组"
+    unit = task["unit"]
+    if unit.startswith("docs/"):
+        unit = unit[len("docs/"):]
+    head = unit.split("/", 1)[0].strip()
+    for r in stages:
+        if str(r[0]) == head:
+            return str(r[1])
     return head or "未分组"
 
 
 def _sub_unit(unit: str, stage_key: str) -> str:
-    u = unit[len("docs/"):] if unit.startswith("docs/") else unit
-    u = u.strip("/")
-    if not u:
-        return ""
-    if stage_key and u == stage_key:
-        return ""
+    u = unit
+    if u.startswith("docs/"):
+        u = u[len("docs/"):]
     if stage_key and u.startswith(stage_key + "/"):
         u = u[len(stage_key) + 1:]
-    parts = [p for p in u.split("/") if p]
-    return parts[-1] if parts else ""
+    elif u == stage_key:
+        return ""
+    u = u.strip("/")
+    return u.rsplit("/", 1)[-1] if u else ""
 
 
 def _card_event_li(e: dict, tasks: dict) -> str:
@@ -1434,10 +1078,6 @@ def _card_event_li(e: dict, tasks: dict) -> str:
 
 
 def board_columns(tasks: dict, stages: list) -> list[dict]:
-    """Group all tasks into Kanban columns:
-    [未分组 (if any)] + configured stages (in order, preserving empty stages).
-    Lifecycle visibility (adr/rfc/spike/archived) is controlled interactively by
-    the top tier filter pills (defaulting to adr + rfc)."""
     buckets: dict[str, list] = {}
     for t in tasks.values():
         unit = t["unit"]
@@ -1454,66 +1094,25 @@ def board_columns(tasks: dict, stages: list) -> list[dict]:
         stage_keys = {str(r[0]) for r in stages}
         misc = [t for k, grp in buckets.items() if k not in stage_keys for t in grp]
         if misc:
-            cols.append({"key": "", "label": "未分组", "question": "",
-                         "tasks": _order_cards(misc), "kind": "misc"})
+            cols.append({"key": "", "label": "未分组", "question": "", "tasks": _order_cards(misc), "kind": "misc"})
         for r in stages:
             key, label = str(r[0]), str(r[1])
             q = str(r[2]) if len(r) > 2 else ""
-            cols.append({"key": key, "label": label, "question": q,
-                         "tasks": _order_cards(buckets.get(key, [])), "kind": "stage"})
+            cols.append({"key": key, "label": label, "question": q, "tasks": _order_cards(buckets.get(key, [])), "kind": "stage"})
     else:
         if "" in buckets:
-            cols.append({"key": "", "label": "未分组", "question": "",
-                         "tasks": _order_cards(buckets.pop("")), "kind": "misc"})
+            cols.append({"key": "", "label": "未分组", "question": "", "tasks": _order_cards(buckets.pop("")), "kind": "misc"})
         def sort_key(head: str):
             p = head.split("-", 1)[0]
             return (0, int(p), head) if p.isdigit() else (1, 0, head)
         for head in sorted(buckets, key=sort_key):
-            cols.append({"key": head, "label": head, "question": "",
-                         "tasks": _order_cards(buckets[head]), "kind": "stage"})
-
+            cols.append({"key": head, "label": head, "question": "", "tasks": _order_cards(buckets[head]), "kind": "stage"})
     return cols
 
 
-def _quick_action_buttons_html(quad: str) -> str:
-    if quad == "planned":
-        return (
-            '<div class="kc-quick">'
-            '<button type="button" class="kc-qbtn is-done js-quick-act" data-act="done">✓ 已落地</button>'
-            '<button type="button" class="kc-qbtn is-shelve js-quick-act" data-act="shelve">⏸ 暂未落地</button>'
-            '</div>'
-        )
-    if quad == "spike_done":
-        return (
-            '<div class="kc-quick">'
-            '<button type="button" class="kc-qbtn is-adr js-quick-act" data-act="promote">★ 设为对外交付</button>'
-            '</div>'
-        )
-    if quad == "delivered":
-        return (
-            '<div class="kc-quick">'
-            '<button type="button" class="kc-qbtn is-replan js-quick-act" data-act="demote">↩ 降为 Spike</button>'
-            '</div>'
-        )
-    return (
-        '<div class="kc-quick">'
-        '<button type="button" class="kc-qbtn is-replan js-quick-act" data-act="replan">↻ 重新计划</button>'
-        '</div>'
-    )
-
-
 def kanban_board(tasks: dict, stages: list) -> str:
-    """Module-column Kanban board: each configured stage (plus 未分组) is
-    a column of task cards with drag-and-drop reordering/moves and inline CRUD.
-    Each card surfaces its quadrant badge, module, content, deliverables,
-    one-click quadrant actions, and optional reasoning chain."""
     cols = board_columns(tasks, stages)
-
-    col_of: dict[str, tuple[str, str]] = {}
-    for col in cols:
-        for t in col["tasks"]:
-            col_of[t["id"]] = (col["kind"], col["key"])
-
+    col_of = {t["id"]: (col["kind"], col["key"]) for col in cols for t in col["tasks"]}
     inbound: dict[str, int] = {}
     children_by_parent: dict[str, list[dict]] = {}
     for t in tasks.values():
@@ -1523,8 +1122,6 @@ def kanban_board(tasks: dict, stages: list) -> str:
         for e in t["events"]:
             if e["type"] == "link" and e.get("to") in tasks and e["to"] != t["id"]:
                 inbound[e["to"]] = inbound.get(e["to"], 0) + 1
-    for p_kids in children_by_parent.values():
-        p_kids.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
     children_count = {p: len(p_kids) for p, p_kids in children_by_parent.items()}
 
     col_htmls: list[str] = []
@@ -1532,156 +1129,84 @@ def kanban_board(tasks: dict, stages: list) -> str:
         cards: list[str] = []
         for t in col["tasks"]:
             tid, st = t["id"], t["status"]
-            tier = t.get("tier") or DEFAULT_TIER
-            quad = task_quadrant(st, tier)
             sub = _sub_unit(t["unit"], col["key"])
             inb = inbound.get(tid, 0)
             fork_n = children_count.get(tid, 0)
             par_id = (t.get("parent") or "").strip()
-            nested_in = (
-                par_id
-                if (par_id and par_id in tasks
-                    and col_of.get(tid) == col_of.get(par_id))
-                else ""
-            )
+            nested_in = par_id if (par_id and par_id in tasks and col_of.get(tid) == col_of.get(par_id)) else ""
             pills = [
-                f'<span class="q-pill q-{quad}" title="象限">{esc(QUADRANT_ZH[quad])}</span>',
+                f'<span class="st-pill st-{st}" title="状态">{esc(STATUS_SHORT_ZH[st])}</span>',
                 f'<span class="kc-pill is-mod" title="所属模块">{esc(col["label"])}</span>',
             ]
             if sub:
                 pills.append(f'<span class="kc-pill" title="{esc(t["unit"])}">{esc(sub)}</span>')
             if par_id:
                 par_title = tasks[par_id]["title"] if par_id in tasks else par_id
-                pills.append(
-                    f'<button type="button" class="kc-pill is-parent js-open-parent" '
-                    f'data-parent="{esc(par_id)}" '
-                    f'title="派生自：{esc(par_title)}（点击查看父卡）">↳ {esc(par_id)}</button>'
-                )
+                pills.append(f'<button type="button" class="kc-pill is-parent js-open-parent" data-parent="{esc(par_id)}" title="派生自：{esc(par_title)}">↳ {esc(par_id)}</button>')
             if fork_n:
-                pills.append(
-                    f'<button type="button" class="kc-pill is-fork js-open-drawer" '
-                    f'title="点击在右侧面板查看子任务卡片">⎇ 子任务 {fork_n}</button>'
-                )
+                pills.append(f'<button type="button" class="kc-pill is-fork js-open-drawer">⎇ 子卡 {fork_n}</button>')
             if inb:
                 pills.append(f'<span class="kc-pill is-inb" title="被其他任务衔接">↩{inb}</span>')
-
             delivs = _effective_deliverables(t)
             if delivs:
-                d_links = "".join(_deliverable_link_html(d) for d in delivs)
-                deliv_html = f'<div class="kc-delivs"><span class="kc-deliv-lbl">交付物</span>{d_links}</div>'
+                deliv_html = f'<div class="kc-delivs"><span class="kc-deliv-lbl">交付物</span>{"".join(_deliverable_link_html(d) for d in delivs)}</div>'
             else:
-                deliv_html = (
-                    '<div class="kc-delivs is-none"><span class="kc-deliv-lbl">交付物：</span>'
-                    '<button type="button" class="kc-deliv-add js-edit-task">+ 添加链接</button></div>'
-                )
-
-            quick_html = _quick_action_buttons_html(quad)
-
+                deliv_html = '<div class="kc-delivs is-none"><span class="kc-deliv-lbl">交付物：</span><button type="button" class="kc-deliv-add js-edit-task">+ 添加链接</button></div>'
             d0, d1 = t["ts0"][5:10], t["ts1"][5:10]
             date_span = d0 if d0 == d1 else f"{d0} ~ {d1}"
             evs = [e for e in t["events"] if e["type"] not in ("task.new", "task.update")]
-            chain_html = ""
-            if evs:
-                items = "".join(_card_event_li(e, tasks) for e in evs)
-                chain_html = (f'<details class="kc-chain"><summary>推理链 · {len(evs)} 条</summary>'
-                              f'<ul class="kc-evs">{items}</ul></details>')
-
-            shelve_icon = (
-                '<button type="button" class="kb-ibtn is-danger js-shelve-task" title="标为想过未落地">⏸</button>'
-                if quad != "shelved" else ""
-            )
-            acts_html = (
-                '<span class="kc-acts">'
-                '<button type="button" class="kb-ibtn js-edit-task" title="编辑卡片">✎</button>'
-                f'{shelve_icon}'
-                '</span>')
+            chain_html = (f'<details class="kc-chain"><summary>推理链 · {len(evs)} 条</summary><ul class="kc-evs">{"".join(_card_event_li(e, tasks) for e in evs)}</ul></details>') if evs else ""
+            acts_html = '<span class="kc-acts"><button type="button" class="kb-ibtn js-edit-task" title="编辑卡片">✎</button></span>'
             pur = t["contract"].get("purpose") or ""
             delivs_json = json.dumps(t.get("deliverables") or [], ensure_ascii=False)
             cards.append(
-                f'<article class="kb-card q-{quad} st-{st} tier-{tier}" id="{esc(tid)}" data-id="{esc(tid)}" '
-                f'data-st="{st}" data-tier="{tier}" data-quad="{quad}" data-ts1="{esc(t["ts1"])}" '
-                f'data-col-kind="{col["kind"]}" data-col-key="{esc(col["key"])}" '
-                f'data-has-deliv="{1 if delivs else 0}" '
-                f'data-title="{esc(t["title"])}" data-unit="{esc(t["unit"])}" '
-                f'data-parent="{esc(par_id)}" data-nested-in="{esc(nested_in)}" data-purpose="{esc(pur)}" '
-                f'data-content="{esc(t.get("content") or "")}" '
+                f'<article class="kb-card st-{st}" id="{esc(tid)}" data-id="{esc(tid)}" data-st="{st}" data-ts1="{esc(t["ts1"])}" '
+                f'data-col-kind="{col["kind"]}" data-col-key="{esc(col["key"])}" data-has-deliv="{1 if delivs else 0}" '
+                f'data-title="{esc(t["title"])}" data-unit="{esc(t["unit"])}" data-parent="{esc(par_id)}" '
+                f'data-nested-in="{esc(nested_in)}" data-purpose="{esc(pur)}" data-content="{esc(t.get("content") or "")}" '
                 f'data-deliverables="{esc(delivs_json)}" draggable="true">'
-                f'<div class="kc-top">'
-                f'<a class="kc-title" href="{esc(tid)}.html">{esc(t["title"])}</a>{acts_html}</div>'
-                f'<div class="kc-pills">{"".join(pills)}</div>'
-                f'{_task_content_html(t)}'
-                f'{deliv_html}'
-                f'{quick_html}'
-                f'<div class="kc-foot"><span class="kc-date" title="{esc(t["ts0"])} ~ {esc(t["ts1"])}">'
-                f'{esc(date_span)}</span><span title="任务 ID">{esc(tid)}</span></div>'
-                f'{chain_html}</article>')
+                f'<div class="kc-top"><a class="kc-title" href="{esc(tid)}.html">{esc(t["title"])}</a>{acts_html}</div>'
+                f'<div class="kc-pills">{"".join(pills)}</div>{_task_content_html(t)}{deliv_html}{_quick_action_buttons_html(st)}'
+                f'<div class="kc-foot"><span class="kc-date">{esc(date_span)}</span><span title="任务 ID">{esc(tid)}</span></div>{chain_html}</article>')
 
-        body = "".join(cards) if cards else '<div class="kb-empty">暂无任务</div>'
+        body = "".join(cards) if cards else '<div class="kb-empty">暂无卡片</div>'
         kind_cls = f" kb-{col['kind']}" if col["kind"] != "stage" else ""
         empty_cls = " is-empty" if not cards else ""
         q_html = f'<div class="kb-q">{esc(col["question"])}</div>' if col["question"] else ""
-        head_drag = ""
-        col_acts = ""
-        if col["kind"] == "stage":
-            head_drag = ' draggable="true" title="拖拽调整模块顺序"'
-            col_acts = (
-                '<span class="kb-col-acts">'
-                '<button type="button" class="kb-ibtn js-edit-col" title="编辑模块">✎</button>'
-                '<button type="button" class="kb-ibtn is-danger js-del-col" title="删除模块">×</button>'
-                '</span>')
-        add_btn = '<button type="button" class="kb-add-card js-add-card">+ 添加</button>'
+        head_drag = ' draggable="true" title="拖拽调整模块顺序"' if col["kind"] == "stage" else ""
+        col_acts = ('<span class="kb-col-acts"><button type="button" class="kb-ibtn js-edit-col" title="编辑模块">✎</button>'
+                    '<button type="button" class="kb-ibtn is-danger js-del-col" title="删除模块">×</button></span>') if col["kind"] == "stage" else ""
         col_htmls.append(
-            f'<section class="kb-col{kind_cls}{empty_cls}" data-total="{len(cards)}" '
-            f'data-kind="{col["kind"]}" data-key="{esc(col["key"])}" '
-            f'data-label="{esc(col["label"])}" data-question="{esc(col["question"])}">'
-            f'<div class="kb-head"{head_drag}><span class="kb-badge">{esc(col["label"])}</span>'
-            f'<span class="kb-cnt">{len(cards)} 项</span>{col_acts}</div>'
-            f'{q_html}<div class="kb-list">{body}</div>{add_btn}</section>')
-
+            f'<section class="kb-col{kind_cls}{empty_cls}" data-total="{len(cards)}" data-kind="{col["kind"]}" '
+            f'data-key="{esc(col["key"])}" data-label="{esc(col["label"])}" data-question="{esc(col["question"])}">'
+            f'<div class="kb-head"{head_drag}><span class="kb-badge">{esc(col["label"])}</span><span class="kb-cnt">{len(cards)} 项</span>{col_acts}</div>'
+            f'{q_html}<div class="kb-list">{body}</div><button type="button" class="kb-add-card js-add-card">+ 添加</button></section>')
     col_htmls.append('<button type="button" class="kb-add-col js-add-col">+ 新增模块</button>')
     return f'<div class="kb-board" id="kb-board">{"".join(col_htmls)}</div>'
 
 
-def quadrant_board_html() -> str:
-    """Four-quadrant Kanban shell; JS moves the existing .kb-card nodes between
-    #kb-board and #kb-quad-board so card IDs remain unique in the DOM."""
-    cols = []
-    for q in QUADRANT_ORDER:
-        cols.append(
-            f'<section class="kb-col" data-kind="quadrant" data-quad="{q}" data-key="{q}" '
-            f'data-label="{esc(QUADRANT_ZH[q])}">'
-            f'<div class="kb-head"><span class="kb-badge">'
-            f'<i class="sdot" style="background:{QUADRANT_DOT[q]}"></i>{esc(QUADRANT_ZH[q])}</span>'
-            f'<span class="kb-cnt">0 项</span></div>'
-            f'<div class="kb-q">{esc(QUADRANT_SUB[q])}</div>'
-            f'<div class="kb-list"><div class="kb-empty">暂无任务</div></div>'
-            f'<button type="button" class="kb-add-card js-add-card">+ 添加</button></section>')
-    return f'<div class="kb-board" id="kb-quad-board" hidden>{"".join(cols)}</div>'
+def status_board_html() -> str:
+    cols = [
+        f'<section class="kb-col" data-kind="status" data-st="{st}" data-key="{st}" data-label="{esc(STATUS_ZH[st])}">'
+        f'<div class="kb-head"><span class="kb-badge"><i class="sdot" style="background:{STATUS_DOT[st]}"></i>{esc(STATUS_ZH[st])}</span><span class="kb-cnt">0 项</span></div>'
+        f'<div class="kb-q">{esc(STATUS_SUB[st])}</div><div class="kb-list"><div class="kb-empty">暂无卡片</div></div>'
+        f'<button type="button" class="kb-add-card js-add-card">+ 添加</button></section>'
+        for st in STATUS_ORDER
+    ]
+    return f'<div class="kb-board" id="kb-status-board" hidden>{"".join(cols)}</div>'
 
 
-def bar_html(quad_counts: dict[str, int] | None = None) -> str:
-    qc = quad_counts or {k: 0 for k in QUADRANTS}
-    quad_chips = "".join(
-        f'<button type="button" class="qch on" '
-        f'data-qf="{k}" title="点击开关 {QUADRANT_ZH[k]} 卡片">{QUADRANT_ZH[k]} {qc.get(k, 0)}</button>'
-        for k in QUADRANTS
-    )
-    items = [("all", "全部"), ("has-deliv", "有交付物"), ("t-option", "有方案"),
-             ("t-decision", "有裁决"), ("t-link", "有衔接")]
+def bar_html(counts: dict[str, int] | None = None) -> str:
+    sc = counts or {k: 0 for k in STATUSES}
+    st_chips = "".join(f'<button type="button" class="sch on" data-sf="{k}">{STATUS_ZH[k]} {sc.get(k, 0)}</button>' for k in STATUSES)
     chips = "".join(f'<button class="fch{" on" if k == "all" else ""}" data-f="{k}">{v}</button>'
-                    for k, v in items)
-    view_seg = ('<span class="view-seg" id="view-seg">'
-                '<button type="button" class="vseg on" data-v="module">按模块</button>'
-                '<button type="button" class="vseg" data-v="quadrant">按四象限</button>'
-                '</span>')
-    return (f'<div class="bar">{view_seg}'
-            '<input id="q" type="search" placeholder="筛选：标题 / 结论 / 交付物 / 推理链…">'
-            f'<span class="qchips" id="qchips">{quad_chips}</span>'
-            '<span class="bar-sep"></span>'
-            f'<span class="fchips" id="fchips">{chips}</span>'
-            '<span class="bar-right">'
-            '<label class="bar-tog"><input type="checkbox" id="hide-empty"> 隐藏空列</label>'
-            '<span class="meta" id="cnt"></span></span></div>')
+                    for k, v in [("all", "全部"), ("has-deliv", "有交付物"), ("t-option", "有方案"), ("t-decision", "有裁决"), ("t-link", "有衔接")])
+    view_seg = ('<span class="view-seg" id="view-seg"><button type="button" class="vseg on" data-v="module">按模块</button>'
+                '<button type="button" class="vseg" data-v="status">按状态</button></span>')
+    return (f'<div class="bar">{view_seg}<input id="q" type="search" placeholder="筛选：标题 / 结论 / 交付物 / 推理链…">'
+            f'<span class="schips" id="schips">{st_chips}</span><span class="bar-sep"></span>'
+            f'<span class="fchips" id="fchips">{chips}</span><span class="bar-right">'
+            '<label class="bar-tog"><input type="checkbox" id="hide-empty"> 隐藏空列</label><span class="meta" id="cnt"></span></span></div>')
 
 
 def _board_tasks_payload(tasks: dict, stages: list) -> dict:
@@ -1690,640 +1215,307 @@ def _board_tasks_payload(tasks: dict, stages: list) -> dict:
         par = (sub.get("parent") or "").strip()
         if par and par in tasks and par != sub["id"]:
             children_map.setdefault(par, []).append(sub["id"])
-    payload: dict[str, dict] = {}
-    for tid, t in tasks.items():
-        tier = t.get("tier") or DEFAULT_TIER
-        st = t["status"]
-        quad = task_quadrant(st, tier)
-        payload[tid] = {
-            "id": tid,
-            "title": t["title"],
-            "status": st,
-            "status_zh": STATUS_ZH.get(st, st),
-            "tier": tier,
-            "tier_zh": TIER_ZH.get(tier, tier),
-            "tier_short": TIER_SHORT_ZH.get(tier, tier),
-            "quadrant": quad,
-            "quadrant_zh": QUADRANT_ZH.get(quad, quad),
-            "unit": t["unit"],
-            "module": _module_label(t, stages),
-            "content": t.get("content") or "",
-            "effective_content": _effective_content_text(t),
-            "deliverables": _effective_deliverables(t),
-            "parent": (t.get("parent") or "").strip() or None,
-            "children_ids": children_map.get(tid, []),
-            "ts0": t["ts0"],
-            "ts1": t["ts1"],
+    return {
+        tid: {
+            "id": tid, "title": t["title"], "status": t["status"],
+            "status_zh": STATUS_ZH.get(t["status"], t["status"]),
+            "status_short": STATUS_SHORT_ZH.get(t["status"], t["status"]),
+            "unit": t["unit"], "module": _module_label(t, stages),
+            "content": t.get("content") or "", "effective_content": _effective_content_text(t),
+            "deliverables": _effective_deliverables(t), "parent": (t.get("parent") or "").strip() or None,
+            "children_ids": children_map.get(tid, []), "ts0": t["ts0"], "ts1": t["ts1"],
             "event_count": len([e for e in t["events"] if e["type"] not in ("task.new", "task.update")]),
         }
-    return payload
+        for tid, t in tasks.items()
+    }
 
 
 def _task_drawer_html(tasks: dict, stages: list) -> str:
-    data_json = json.dumps(_board_tasks_payload(tasks, stages), ensure_ascii=False).replace("</", "<\\/")
+    data_json = json.dumps(_board_tasks_payload(tasks, stages), ensure_ascii=False).replace("</", r"<\/")
     return (
         f'<script type="application/json" id="why-tasks-data">{data_json}</script>'
         '<div class="td-mask" id="task-drawer-mask" hidden></div>'
         '<aside class="td-panel" id="task-drawer" aria-hidden="true" hidden>'
-        '<div class="td-head">'
-        '<nav class="td-crumbs" id="td-crumbs"></nav>'
-        '<button type="button" class="kb-ibtn td-close" id="td-close" title="关闭（Esc）">×</button>'
-        '</div>'
-        '<div class="td-body" id="td-body"></div>'
-        '</aside>'
+        '<div class="td-head"><nav class="td-crumbs" id="td-crumbs"></nav>'
+        '<button type="button" class="kb-ibtn td-close" id="td-close" title="关闭（Esc）">×</button></div>'
+        '<div class="td-body" id="td-body"></div></aside>'
     )
 
 
 def _edit_dialogs_html(stages: list) -> str:
-    opts = ['<option value="misc">未分组</option>']
-    for r in stages:
-        k, lbl = str(r[0]), str(r[1])
-        opts.append(f'<option value="{esc(k)}">{esc(lbl)}</option>')
-    st_opts = "".join(f'<option value="{s}">{STATUS_ZH[s]}</option>' for s in STATUSES)
-    tier_opts = "".join(f'<option value="{k}">{TIER_ZH[k]}</option>' for k in ("spike", "deliverable"))
+    opts = ['<option value="misc">未分组</option>'] + [f'<option value="{esc(r[0])}">{esc(r[1])}</option>' for r in stages]
+    st_opts = "".join(f'<option value="{s}">{STATUS_ZH[s]}</option>' for s in STATUS_ORDER)
     return (
         '<dialog class="kb-dlg" id="dlg-col"><form method="dialog" id="form-col">'
         '<h3 id="dlg-col-title">新增模块</h3>'
         '<label class="kb-field">模块名称<input id="col-label" required maxlength="40" placeholder="例如：数据基建"></label>'
         '<label class="kb-field">阶段问题（可选）<input id="col-question" maxlength="120" placeholder="这个阶段要回答什么问题？"></label>'
-        '<label class="kb-field" id="col-key-wrap">目录键名（可选，留空自动生成）'
-        '<input id="col-key" maxlength="40" placeholder="例如：0-data"></label>'
+        '<label class="kb-field" id="col-key-wrap">目录键名（可选，留空自动生成）<input id="col-key" maxlength="40" placeholder="例如：0-data"></label>'
         '<div class="kb-err" id="col-err"></div>'
         '<div class="kb-dlg-foot"><button type="button" class="kb-btn js-dlg-cancel">取消</button>'
         '<button type="submit" class="kb-btn is-primary">保存</button></div></form></dialog>'
         '<dialog class="kb-dlg" id="dlg-task"><form method="dialog" id="form-task">'
         '<h3 id="dlg-task-title">添加卡片</h3>'
         '<div class="kb-presets" id="task-presets">'
-        '<button type="button" class="kb-preset" data-quad="planned" data-st="planned" data-tier="spike">计划要做</button>'
-        '<button type="button" class="kb-preset" data-quad="spike_done" data-st="done" data-tier="spike">探索已完成</button>'
-        '<button type="button" class="kb-preset" data-quad="delivered" data-st="done" data-tier="deliverable">正式交付</button>'
-        '<button type="button" class="kb-preset" data-quad="shelved" data-st="shelved" data-tier="spike">想过未落地</button>'
-        '</div>'
-        '<label class="kb-field">任务名称<input id="task-title" required maxlength="120" placeholder="简洁描述任务或想法"></label>'
+        '<button type="button" class="kb-preset" data-st="todo">待做</button>'
+        '<button type="button" class="kb-preset" data-st="done">已完成</button></div>'
+        '<label class="kb-field">名称<input id="task-title" required maxlength="120" placeholder="简洁描述要做的事或已完成的工作"></label>'
         f'<label class="kb-field">所属模块<select id="task-col">{"".join(opts)}</select></label>'
-        f'<label class="kb-field">落地状态<select id="task-status">{st_opts}</select></label>'
-        f'<label class="kb-field">交付边界<select id="task-tier">{tier_opts}</select></label>'
-        '<label class="kb-field">父任务 ID（可选，派生来源）<input id="task-parent" maxlength="40" placeholder="留空表示独立卡片，如 T-20261230-2"></label>'
-        '<label class="kb-field">内容<textarea id="task-content" placeholder="结论、想法或未落地原因（留空时自动从推理链提炼）"></textarea></label>'
-        '<div class="kb-field"><span>交付物链接（图表 HTML / PDF / PNG / MD 等）</span>'
-        '<div class="kd-rows" id="task-delivs"></div>'
+        f'<label class="kb-field">状态<select id="task-status">{st_opts}</select></label>'
+        '<label class="kb-field">父任务 ID（可选，派生来源）<input id="task-parent" maxlength="40" placeholder="留空表示独立卡片"></label>'
+        '<label class="kb-field">内容<textarea id="task-content" placeholder="结论或产出说明"></textarea></label>'
+        '<div class="kb-field"><span>交付物链接</span><div class="kd-rows" id="task-delivs"></div>'
         '<button type="button" class="kb-btn" id="add-deliv-row" style="align-self:flex-start">+ 添加交付物</button></div>'
         '<label class="kb-field" id="task-note-wrap">追加批注（可选）<input id="task-note" placeholder="变更原因或补充说明"></label>'
         '<div class="kb-err" id="task-err"></div>'
-        '<div class="kb-dlg-foot"><button type="button" class="kb-btn is-danger" id="task-shelve-btn" hidden>标为想过未落地</button>'
-        '<button type="button" class="kb-btn js-dlg-cancel">取消</button>'
+        '<div class="kb-dlg-foot"><button type="button" class="kb-btn js-dlg-cancel">取消</button>'
         '<button type="submit" class="kb-btn is-primary">保存</button></div></form></dialog>')
 
 
 SCRIPT = r"""
 <script>
 const q=document.getElementById('q'),board=document.getElementById('kb-board'),
-      qBoard=document.getElementById('kb-quad-board'),
+      sBoard=document.getElementById('kb-status-board'),
       hideEmpty=document.getElementById('hide-empty');
-let mode='all',quadFilter='',viewMode='module';
-const activeQuads=new Set(['delivered','spike_done','planned','shelved']);
-function computeQuad(st,tier){
- if(st==='shelved')return 'shelved';
- if(st==='planned')return 'planned';
- return (tier==='deliverable')?'delivered':'spike_done';}
+let mode='all',stFilter='',viewMode='module';
+const activeStatuses=new Set(['todo','done']);
 function sortCardsDesc(list){
  const cards=[...list.querySelectorAll('.kb-card')];
  cards.sort((a,b)=>(b.dataset.ts1||'').localeCompare(a.dataset.ts1||'')||(b.dataset.id||'').localeCompare(a.dataset.id||''));
  cards.forEach(c=>list.appendChild(c));}
 function syncEmptyPlaceholders(){
  document.querySelectorAll('.kb-board .kb-col .kb-list').forEach(list=>{
-  const has=!!list.querySelector('.kb-card');
-  let emp=list.querySelector('.kb-empty');
-  if(!has&&!emp){emp=document.createElement('div');emp.className='kb-empty';emp.textContent='暂无任务';list.appendChild(emp);}
+  const has=!!list.querySelector('.kb-card');let emp=list.querySelector('.kb-empty');
+  if(!has&&!emp){emp=document.createElement('div');emp.className='kb-empty';emp.textContent='暂无卡片';list.appendChild(emp);}
   else if(has&&emp){emp.remove();}});}
 function findModuleCol(c){
  const ck=c.dataset.colKind,key=c.dataset.colKey||'';
  if(ck==='stage')return [...board.querySelectorAll('.kb-col[data-kind="stage"]')].find(x=>x.dataset.key===key)||board.querySelector('.kb-col[data-kind="misc"]');
  return board.querySelector('.kb-col[data-kind="misc"]')||board.querySelector('.kb-col[data-kind="stage"]');}
 function setViewMode(v,persist=true){
- if(!board||!qBoard)return;
- viewMode=(v==='quadrant')?'quadrant':'module';
+ if(!board||!sBoard)return;viewMode=(v==='status')?'status':'module';
  document.querySelectorAll('.vseg').forEach(b=>b.classList.toggle('on',b.dataset.v===viewMode));
  const cards=[...document.querySelectorAll('.kb-card')];
- if(viewMode==='quadrant'){
-  cards.forEach(c=>{
-   const col=qBoard.querySelector(`.kb-col[data-quad="${c.dataset.quad}"] .kb-list`);
-   if(col)col.appendChild(c);});
-  qBoard.querySelectorAll('.kb-list').forEach(sortCardsDesc);
-  board.hidden=true;qBoard.hidden=false;
-  qBoard.classList.toggle('kb-hide-empty',!!(hideEmpty&&hideEmpty.checked));
+ if(viewMode==='status'){
+  cards.forEach(c=>{const col=sBoard.querySelector(`.kb-col[data-st="${c.dataset.st}"] .kb-list`);if(col)col.appendChild(c);});
+  sBoard.querySelectorAll('.kb-list').forEach(sortCardsDesc);
+  board.hidden=true;sBoard.hidden=false;sBoard.classList.toggle('kb-hide-empty',!!(hideEmpty&&hideEmpty.checked));
  }else{
-  cards.forEach(c=>{
-   const col=findModuleCol(c);
-   const list=col?.querySelector('.kb-list');
-   if(list)list.appendChild(c);});
+  cards.forEach(c=>{const col=findModuleCol(c);const list=col?.querySelector('.kb-list');if(list)list.appendChild(c);});
   board.querySelectorAll('.kb-list').forEach(sortCardsDesc);
-  qBoard.hidden=true;board.hidden=false;
-  board.classList.toggle('kb-hide-empty',!!(hideEmpty&&hideEmpty.checked));
+  sBoard.hidden=true;board.hidden=false;board.classList.toggle('kb-hide-empty',!!(hideEmpty&&hideEmpty.checked));
  }
- syncEmptyPlaceholders();
- if(persist){try{localStorage.setItem('whylog_view_mode',viewMode);}catch(_){}}
- apply();}
-function activeBoard(){return (viewMode==='quadrant'&&qBoard)?qBoard:board;}
+ syncEmptyPlaceholders();if(persist){try{localStorage.setItem('whylog_view_mode',viewMode);}catch(_){}}apply();}
+function activeBoard(){return (viewMode==='status'&&sBoard)?sBoard:board;}
 function cardHit(c){
- const cq=c.dataset.quad||'planned';
- if(activeQuads.size&&!activeQuads.has(cq))return false;
- const s=q.value.trim().toLowerCase();
- if(s&&!c.textContent.toLowerCase().includes(s))return false;
- if(quadFilter&&cq!==quadFilter)return false;
- if(mode==='has-deliv')return c.dataset.hasDeliv==='1';
- if(mode!=='all')return !!c.querySelector('.kc-evs .'+mode);
- return true;}
+ const cs=c.dataset.st||'todo';if(activeStatuses.size&&!activeStatuses.has(cs))return false;
+ const s=q.value.trim().toLowerCase();if(s&&!c.textContent.toLowerCase().includes(s))return false;
+ if(stFilter&&cs!==stFilter)return false;if(mode==='has-deliv')return c.dataset.hasDeliv==='1';
+ if(mode!=='all')return !!c.querySelector('.kc-evs .'+mode);return true;}
 function apply(){
- const ab=activeBoard();
- if(!ab)return;
- const s=q.value.trim().toLowerCase();
- let vis=0,tot=0;
- if(viewMode==='quadrant'){
+ const ab=activeBoard();if(!ab)return;const s=q.value.trim().toLowerCase();let vis=0,tot=0;
+ if(viewMode==='status'){
   ab.querySelectorAll('.kb-col').forEach(col=>{
-   const cards=col.querySelectorAll('.kb-card');
-   let cv=0;
-   cards.forEach(c=>{
-    c.classList.remove('is-nested-hidden');
-    const ok=cardHit(c);c.classList.toggle('no-hit',!ok);if(ok)cv++;});
-   tot+=cards.length;vis+=cv;
-   col.classList.toggle('is-empty',cv===0);
-   const cnt=col.querySelector('.kb-cnt');
-   if(cnt)cnt.textContent=(cv===cards.length)?(cards.length+' 项'):(cv+' / '+cards.length+' 项');
-  });
+   const cards=col.querySelectorAll('.kb-card');let cv=0;
+   cards.forEach(c=>{c.classList.remove('is-nested-hidden');const ok=cardHit(c);c.classList.toggle('no-hit',!ok);if(ok)cv++;});
+   tot+=cards.length;vis+=cv;col.classList.toggle('is-empty',cv===0);
+   const cnt=col.querySelector('.kb-cnt');if(cnt)cnt.textContent=(cv===cards.length)?(cards.length+' 项'):(cv+' / '+cards.length+' 项');});
  }else{
-  const rawHit=new Map();
-  ab.querySelectorAll('.kb-card').forEach(c=>rawHit.set(c.dataset.id,cardHit(c)));
+  const rawHit=new Map();ab.querySelectorAll('.kb-card').forEach(c=>rawHit.set(c.dataset.id,cardHit(c)));
   ab.querySelectorAll('.kb-col').forEach(col=>{
-   const cards=[...col.querySelectorAll('.kb-card')];
-   let colShown=0,colTopTotal=0;
+   const cards=[...col.querySelectorAll('.kb-card')];let colShown=0,colTopTotal=0;
    cards.forEach(c=>{
-    const ni=c.dataset.nestedIn||'';
-    const par=ni?document.getElementById(ni):null;
+    const ni=c.dataset.nestedIn||'';const par=ni?document.getElementById(ni):null;
     const nested=!s&&!!(ni&&par&&col.contains(par)&&rawHit.get(ni));
-    if(nested){
-     c.classList.add('is-nested-hidden');
-     c.classList.remove('no-hit');
-    }else{
-     c.classList.remove('is-nested-hidden');
-     colTopTotal++;
-     const ok=!!rawHit.get(c.dataset.id);
-     c.classList.toggle('no-hit',!ok);
-     if(ok)colShown++;
-    }
-   });
-   tot+=colTopTotal;vis+=colShown;
-   col.classList.toggle('is-empty',colShown===0);
-   const cnt=col.querySelector('.kb-cnt');
-   if(cnt)cnt.textContent=(colShown===colTopTotal)?(colTopTotal+' 项'):(colShown+' / '+colTopTotal+' 项');
-  });
+    if(nested){c.classList.add('is-nested-hidden');c.classList.remove('no-hit');}
+    else{c.classList.remove('is-nested-hidden');colTopTotal++;const ok=!!rawHit.get(c.dataset.id);c.classList.toggle('no-hit',!ok);if(ok)colShown++;}});
+   tot+=colTopTotal;vis+=colShown;col.classList.toggle('is-empty',colShown===0);
+   const cnt=col.querySelector('.kb-cnt');if(cnt)cnt.textContent=(colShown===colTopTotal)?(colTopTotal+' 项'):(colShown+' / '+colTopTotal+' 项');});
  }
- document.getElementById('cnt').textContent=vis+' / '+tot+' 任务';}
+ document.getElementById('cnt').textContent=vis+' / '+tot+' 项';}
 q.addEventListener('input',apply);
 document.querySelectorAll('.vseg').forEach(b=>b.addEventListener('click',()=>setViewMode(b.dataset.v)));
-document.querySelectorAll('.qch[data-qf]').forEach(b=>b.addEventListener('click',()=>{
- const qf=b.dataset.qf;
- if(activeQuads.has(qf)){activeQuads.delete(qf);b.classList.remove('on');}
- else{activeQuads.add(qf);b.classList.add('on');}
- apply();}));
+document.querySelectorAll('.sch[data-sf]').forEach(b=>b.addEventListener('click',()=>{
+ const sf=b.dataset.sf;if(activeStatuses.has(sf)){activeStatuses.delete(sf);b.classList.remove('on');}else{activeStatuses.add(sf);b.classList.add('on');}apply();}));
 document.querySelectorAll('.fch[data-f]').forEach(b=>b.addEventListener('click',()=>{
- document.querySelectorAll('.fch[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');
- mode=b.dataset.f;apply();}));
+ document.querySelectorAll('.fch[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');mode=b.dataset.f;apply();}));
 document.querySelectorAll('.s-count').forEach(b=>b.addEventListener('click',()=>{
- const qk=b.dataset.quad;
- quadFilter=(quadFilter===qk)?'':qk;
- document.querySelectorAll('.s-count').forEach(x=>x.classList.toggle('on',x.dataset.quad===quadFilter));
- apply();}));
+ const sk=b.dataset.st;stFilter=(stFilter===sk)?'':sk;
+ document.querySelectorAll('.s-count').forEach(x=>x.classList.toggle('on',x.dataset.st===stFilter));apply();}));
 if(hideEmpty&&board)hideEmpty.addEventListener('change',()=>{
- board.classList.toggle('kb-hide-empty',hideEmpty.checked);
- if(qBoard)qBoard.classList.toggle('kb-hide-empty',hideEmpty.checked);});
-let savedView='module';
-try{savedView=localStorage.getItem('whylog_view_mode')||'module';}catch(_){}
-setViewMode(savedView==='quadrant'?'quadrant':'module',false);
+ board.classList.toggle('kb-hide-empty',hideEmpty.checked);if(sBoard)sBoard.classList.toggle('kb-hide-empty',hideEmpty.checked);});
+let savedView='module';try{savedView=localStorage.getItem('whylog_view_mode')||'module';}catch(_){}
+setViewMode(savedView==='status'?'status':'module',false);
 async function api(url,body){
- if(location.protocol==='file:')throw new Error('请通过 render_tasklog.py render --open（或 serve --open）打开看板以保存修改');
+ if(location.protocol==='file:')throw new Error('请通过 render_tasklog.py serve --open 打开看板以保存修改');
  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- const d=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
- return d;}
-document.querySelectorAll('.js-dlg-cancel').forEach(b=>b.addEventListener('click',()=>{
- b.closest('dialog').close();}));
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d;}
+document.querySelectorAll('.js-dlg-cancel').forEach(b=>b.addEventListener('click',()=>b.closest('dialog').close()));
 const dlgCol=document.getElementById('dlg-col'),formCol=document.getElementById('form-col');
 let colMode='add',colKey='';
 document.querySelector('.js-add-col')?.addEventListener('click',()=>{
- colMode='add';colKey='';
- document.getElementById('dlg-col-title').textContent='新增模块';
- document.getElementById('col-label').value='';
- document.getElementById('col-question').value='';
- document.getElementById('col-key').value='';
- document.getElementById('col-key-wrap').hidden=false;
- document.getElementById('col-err').textContent='';
- dlgCol.showModal();});
+ colMode='add';colKey='';document.getElementById('dlg-col-title').textContent='新增模块';
+ document.getElementById('col-label').value='';document.getElementById('col-question').value='';
+ document.getElementById('col-key').value='';document.getElementById('col-key-wrap').hidden=false;
+ document.getElementById('col-err').textContent='';dlgCol.showModal();});
 document.querySelectorAll('.js-edit-col').forEach(b=>b.addEventListener('click',()=>{
  const col=b.closest('.kb-col');colMode='update';colKey=col.dataset.key;
  document.getElementById('dlg-col-title').textContent='编辑模块';
  document.getElementById('col-label').value=col.dataset.label;
  document.getElementById('col-question').value=col.dataset.question||'';
- document.getElementById('col-key-wrap').hidden=true;
- document.getElementById('col-err').textContent='';
- dlgCol.showModal();}));
+ document.getElementById('col-key-wrap').hidden=true;document.getElementById('col-err').textContent='';dlgCol.showModal();}));
 formCol?.addEventListener('submit',async e=>{
  e.preventDefault();
- try{
-  const body={action:colMode,label:document.getElementById('col-label').value.trim(),
-              question:document.getElementById('col-question').value.trim()};
-  if(colMode==='add')body.key=document.getElementById('col-key').value.trim();
-  else body.key=colKey;
-  await api('/api/stages',body);location.reload();
- }catch(err){document.getElementById('col-err').textContent=err.message;}});
+ try{const body={action:colMode,label:document.getElementById('col-label').value.trim(),question:document.getElementById('col-question').value.trim()};
+  body.key=colMode==='add'?document.getElementById('col-key').value.trim():colKey;
+  await api('/api/stages',body);location.reload();}catch(err){document.getElementById('col-err').textContent=err.message;}});
 document.querySelectorAll('.js-del-col').forEach(b=>b.addEventListener('click',async()=>{
  const col=b.closest('.kb-col'),n=+col.dataset.total||0;
- const msg=n?`删除模块「${col.dataset.label}」？该列 ${n} 个任务不会丢失，会自动移入「未分组」。`:`删除空模块「${col.dataset.label}」？`;
- if(!confirm(msg))return;
- try{await api('/api/stages',{action:'delete',key:col.dataset.key});location.reload();}
- catch(err){alert(err.message);}}));
+ if(!confirm(n?`删除模块「${col.dataset.label}」？该列 ${n} 张卡片会移入「未分组」。`:`删除空模块「${col.dataset.label}」？`))return;
+ try{await api('/api/stages',{action:'delete',key:col.dataset.key});location.reload();}catch(err){alert(err.message);}}));
 const dlgTask=document.getElementById('dlg-task'),formTask=document.getElementById('form-task');
 let taskMode='add',taskId='';
 function setColSelect(unit){
- const sel=document.getElementById('task-col');
- const u=(unit||'').replace(/^docs\//,'').split('/')[0];
+ const sel=document.getElementById('task-col');const u=(unit||'').replace(/^docs\//,'').split('/')[0];
  sel.value=[...sel.options].some(o=>o.value===u)?u:'misc';}
 const delivBox=document.getElementById('task-delivs');
 function addDelivRow(label='',url=''){
  const row=document.createElement('div');row.className='kd-row';
  const il=document.createElement('input');il.type='text';il.placeholder='名称（可选）';il.value=label;il.className='kd-label';
- const iu=document.createElement('input');iu.type='text';iu.placeholder='路径或 URL，如 outputs/fig.html';iu.value=url;iu.className='kd-url';
- const rm=document.createElement('button');rm.type='button';rm.className='kb-ibtn is-danger';rm.textContent='×';rm.title='删除';
- rm.addEventListener('click',()=>row.remove());
- row.append(il,iu,rm);delivBox.append(row);}
+ const iu=document.createElement('input');iu.type='text';iu.placeholder='路径或 URL';iu.value=url;iu.className='kd-url';
+ const rm=document.createElement('button');rm.type='button';rm.className='kb-ibtn is-danger';rm.textContent='×';
+ rm.addEventListener('click',()=>row.remove());row.append(il,iu,rm);delivBox.append(row);}
 document.getElementById('add-deliv-row')?.addEventListener('click',()=>addDelivRow());
-function resetDelivs(list){
- delivBox.innerHTML='';
- (list||[]).forEach(d=>addDelivRow(d.label||'',d.url||''));
- if(!(list&&list.length))addDelivRow();}
+function resetDelivs(list){delivBox.innerHTML='';(list||[]).forEach(d=>addDelivRow(d.label||'',d.url||''));if(!(list&&list.length))addDelivRow();}
 function collectDelivs(){
- const out=[];
- delivBox.querySelectorAll('.kd-row').forEach(r=>{
-  const label=r.querySelector('.kd-label').value.trim();
-  const url=r.querySelector('.kd-url').value.trim();
-  if(url)out.push({label,url});});
- return out;}
+ const out=[];delivBox.querySelectorAll('.kd-row').forEach(r=>{
+  const label=r.querySelector('.kd-label').value.trim(),url=r.querySelector('.kd-url').value.trim();if(url)out.push({label,url});});return out;}
 const presetWrap=document.getElementById('task-presets');
-function syncPresetActive(){
- const qk=computeQuad(document.getElementById('task-status').value,document.getElementById('task-tier').value);
- presetWrap?.querySelectorAll('.kb-preset').forEach(b=>b.classList.toggle('on',b.dataset.quad===qk));}
-presetWrap?.querySelectorAll('.kb-preset').forEach(b=>b.addEventListener('click',()=>{
- document.getElementById('task-status').value=b.dataset.st;
- document.getElementById('task-tier').value=b.dataset.tier;
- syncPresetActive();}));
+function syncPresetActive(){const st=document.getElementById('task-status').value;presetWrap?.querySelectorAll('.kb-preset').forEach(b=>b.classList.toggle('on',b.dataset.st===st));}
+presetWrap?.querySelectorAll('.kb-preset').forEach(b=>b.addEventListener('click',()=>{document.getElementById('task-status').value=b.dataset.st;syncPresetActive();}));
 document.getElementById('task-status')?.addEventListener('change',syncPresetActive);
-document.getElementById('task-tier')?.addEventListener('change',syncPresetActive);
-function quadTarget(quad){
- if(quad==='delivered')return {status:'done',tier:'deliverable'};
- if(quad==='spike_done')return {status:'done',tier:'spike'};
- if(quad==='shelved')return {status:'shelved',tier:'spike'};
- return {status:'planned',tier:'spike'};}
 document.querySelectorAll('.js-add-card').forEach(b=>b.addEventListener('click',()=>{
  const col=b.closest('.kb-col');taskMode='add';taskId='';
  document.getElementById('dlg-task-title').textContent='添加卡片';
  document.getElementById('task-title').value='';
- const tgt=col.dataset.kind==='quadrant'?quadTarget(col.dataset.quad):{status:'planned',tier:'spike'};
- document.getElementById('task-status').value=tgt.status;
- document.getElementById('task-tier').value=tgt.tier;
- document.getElementById('task-parent').value='';
- if(presetWrap)presetWrap.hidden=false;
- syncPresetActive();
- document.getElementById('task-content').value='';
- resetDelivs([]);
- document.getElementById('task-note').value='';
- document.getElementById('task-note-wrap').hidden=true;
- document.getElementById('task-shelve-btn').hidden=true;
+ document.getElementById('task-status').value=col.dataset.kind==='status'?(col.dataset.st||'todo'):'todo';
+ document.getElementById('task-parent').value='';if(presetWrap)presetWrap.hidden=false;syncPresetActive();
+ document.getElementById('task-content').value='';resetDelivs([]);
+ document.getElementById('task-note').value='';document.getElementById('task-note-wrap').hidden=true;
  document.getElementById('task-err').textContent='';
- if(col.dataset.kind==='stage')setColSelect(col.dataset.key);
- else setColSelect('misc');
- dlgTask.showModal();}));
+ setColSelect(col.dataset.kind==='stage'?col.dataset.key:'misc');dlgTask.showModal();}));
 function openEditDialogForCard(c){
- if(!c)return;
- taskMode='update';taskId=c.dataset.id;
+ if(!c)return;taskMode='update';taskId=c.dataset.id;
  document.getElementById('dlg-task-title').textContent='编辑卡片 · '+taskId;
  document.getElementById('task-title').value=c.dataset.title;
- document.getElementById('task-status').value=c.dataset.st;
- document.getElementById('task-tier').value=c.dataset.tier||'spike';
+ document.getElementById('task-status').value=c.dataset.st||'todo';
  document.getElementById('task-parent').value=c.dataset.parent||'';
- if(presetWrap)presetWrap.hidden=false;
- syncPresetActive();
+ if(presetWrap)presetWrap.hidden=false;syncPresetActive();
  document.getElementById('task-content').value=c.dataset.content||'';
- let list=[];try{list=JSON.parse(c.dataset.deliverables||'[]');}catch(_){}
- resetDelivs(list);
- document.getElementById('task-note').value='';
- document.getElementById('task-note-wrap').hidden=false;
- document.getElementById('task-shelve-btn').hidden=c.dataset.quad==='shelved';
- document.getElementById('task-err').textContent='';
- setColSelect(c.dataset.unit);
- dlgTask.showModal();}
-document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click',()=>{
- openEditDialogForCard(b.closest('.kb-card'));}));
-const WHY_TASKS=(()=>{
- try{return JSON.parse(document.getElementById('why-tasks-data')?.textContent||'{}');}
- catch(_){return {};}})();
-const tdPanel=document.getElementById('task-drawer'),
-      tdMask=document.getElementById('task-drawer-mask'),
-      tdCrumbs=document.getElementById('td-crumbs'),
-      tdBody=document.getElementById('td-body'),
-      tdClose=document.getElementById('td-close');
+ let list=[];try{list=JSON.parse(c.dataset.deliverables||'[]');}catch(_){}resetDelivs(list);
+ document.getElementById('task-note').value='';document.getElementById('task-note-wrap').hidden=false;
+ document.getElementById('task-err').textContent='';setColSelect(c.dataset.unit);dlgTask.showModal();}
+document.querySelectorAll('.js-edit-task').forEach(b=>b.addEventListener('click',()=>openEditDialogForCard(b.closest('.kb-card'))));
+const WHY_TASKS=(()=>{try{return JSON.parse(document.getElementById('why-tasks-data')?.textContent||'{}');}catch(_){return {};}})();
+const tdPanel=document.getElementById('task-drawer'),tdMask=document.getElementById('task-drawer-mask'),
+      tdCrumbs=document.getElementById('td-crumbs'),tdBody=document.getElementById('td-body'),tdClose=document.getElementById('td-close');
 let drawerTaskId='';
 function reloadKeepingDrawer(tid){
  const keep=(tid!==undefined)?tid:drawerTaskId;
- try{if(keep)sessionStorage.setItem('whylog_open_drawer',keep);else sessionStorage.removeItem('whylog_open_drawer');}catch(_){}
- location.reload();}
+ try{if(keep)sessionStorage.setItem('whylog_open_drawer',keep);else sessionStorage.removeItem('whylog_open_drawer');}catch(_){}location.reload();}
 function openAddChildDialog(parentId,unit){
- taskMode='add';taskId='';
- document.getElementById('dlg-task-title').textContent='裂变子任务 · '+parentId;
- document.getElementById('task-title').value='';
- document.getElementById('task-status').value='planned';
- document.getElementById('task-tier').value='internal';
- document.getElementById('task-parent').value=parentId||'';
- if(presetWrap)presetWrap.hidden=false;
- syncPresetActive();
- document.getElementById('task-content').value='';
- resetDelivs([]);
- document.getElementById('task-note').value='';
- document.getElementById('task-note-wrap').hidden=true;
- document.getElementById('task-shelve-btn').hidden=true;
- document.getElementById('task-err').textContent='';
- setColSelect(unit||'misc');
- dlgTask.showModal();}
-function tdMk(tag,cls,text){
- const n=document.createElement(tag);
- if(cls)n.className=cls;
- if(text!==undefined&&text!==null)n.textContent=String(text);
- return n;}
+ taskMode='add';taskId='';document.getElementById('dlg-task-title').textContent='裂变子卡 · '+parentId;
+ document.getElementById('task-title').value='';document.getElementById('task-status').value='todo';
+ document.getElementById('task-parent').value=parentId||'';if(presetWrap)presetWrap.hidden=false;syncPresetActive();
+ document.getElementById('task-content').value='';resetDelivs([]);
+ document.getElementById('task-note').value='';document.getElementById('task-note-wrap').hidden=true;
+ document.getElementById('task-err').textContent='';setColSelect(unit||'misc');dlgTask.showModal();}
+function tdMk(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined&&text!==null)n.textContent=String(text);return n;}
 function tdDelivLink(d){
- const raw=(d.url||'').trim();
- const isExt=/^https?:\/\//.test(raw);
+ const raw=(d.url||'').trim();const isExt=/^https?:\/\//.test(raw);
  const href=(!isExt&&location.protocol.startsWith('http'))?('/files/'+raw.replace(/^\.?\//,'')):raw;
- const a=tdMk('a','kc-deliv','↗ '+(d.label||raw));
- a.href=href;a.target='_blank';a.rel='noopener';
- a.addEventListener('click',e=>e.stopPropagation());
- return a;}
-function childCount(task){
- return (task.children_ids||[]).filter(id=>!!WHY_TASKS[id]).length;}
-function quickActPatch(act){
- if(act==='done')return {status:'done'};
- if(act==='shelve')return {status:'shelved',tier:'spike'};
- if(act==='promote')return {tier:'deliverable',status:'done'};
- if(act==='demote')return {tier:'spike'};
- return {status:'planned'};}
-function makeQuickBtn(tid,act,label,cls,keepDrawer){
+ const a=tdMk('a','kc-deliv','↗ '+(d.label||raw));a.href=href;a.target='_blank';a.rel='noopener';
+ a.addEventListener('click',e=>e.stopPropagation());return a;}
+function makeQuickBtn(tid,targetSt,label,cls,keepDrawer){
  const b=tdMk('button','td-act-btn '+cls,label);b.type='button';
- b.addEventListener('click',async e=>{
-  e.stopPropagation();
-  try{await api('/api/tasks/'+encodeURIComponent(tid)+'/update',quickActPatch(act));reloadKeepingDrawer(keepDrawer);}
-  catch(err){alert(err.message);}});
- return b;}
-function syncInspectingCard(){
- document.querySelectorAll('.kb-card.is-inspecting').forEach(c=>c.classList.remove('is-inspecting'));
- if(drawerTaskId){
-  const el=document.getElementById(drawerTaskId);
-  if(el)el.classList.add('is-inspecting');}}
-function closeTaskDrawer(){
- drawerTaskId='';
- if(tdPanel){tdPanel.hidden=true;tdPanel.setAttribute('aria-hidden','true');}
- if(tdMask)tdMask.hidden=true;
- syncInspectingCard();}
+ b.addEventListener('click',async e=>{e.stopPropagation();
+  try{await api('/api/tasks/'+encodeURIComponent(tid)+'/update',{status:targetSt});reloadKeepingDrawer(keepDrawer);}catch(err){alert(err.message);}});return b;}
+function syncInspectingCard(){document.querySelectorAll('.kb-card.is-inspecting').forEach(c=>c.classList.remove('is-inspecting'));if(drawerTaskId){const el=document.getElementById(drawerTaskId);if(el)el.classList.add('is-inspecting');}}
+function closeTaskDrawer(){drawerTaskId='';if(tdPanel){tdPanel.hidden=true;tdPanel.setAttribute('aria-hidden','true');}if(tdMask)tdMask.hidden=true;syncInspectingCard();}
 function renderTaskDrawer(){
- if(!tdPanel||!tdCrumbs||!tdBody)return;
- const cur=WHY_TASKS[drawerTaskId];
- if(!cur){closeTaskDrawer();return;}
- // Breadcrumbs
- tdCrumbs.replaceChildren();
- const rootBtn=tdMk('button','td-crumb','看板');
- rootBtn.type='button';rootBtn.addEventListener('click',closeTaskDrawer);
- tdCrumbs.append(rootBtn);
- const chain=[],seen=new Set([cur.id]);
- let p=cur.parent;
+ if(!tdPanel||!tdCrumbs||!tdBody)return;const cur=WHY_TASKS[drawerTaskId];if(!cur){closeTaskDrawer();return;}
+ tdCrumbs.replaceChildren();const rootBtn=tdMk('button','td-crumb','看板');rootBtn.type='button';rootBtn.addEventListener('click',closeTaskDrawer);tdCrumbs.append(rootBtn);
+ const chain=[],seen=new Set([cur.id]);let p=cur.parent;
  while(p&&WHY_TASKS[p]&&!seen.has(p)){seen.add(p);chain.unshift(WHY_TASKS[p]);p=WHY_TASKS[p].parent;}
- chain.forEach(anc=>{
-  tdCrumbs.append(tdMk('span','td-sep','›'));
-  const ab=tdMk('button','td-crumb',anc.title);
-  ab.type='button';ab.title=anc.id+' · '+anc.title;
-  ab.addEventListener('click',()=>openTaskDrawer(anc.id));
-  tdCrumbs.append(ab);});
- tdCrumbs.append(tdMk('span','td-sep','›'));
- const curCr=tdMk('span','td-crumb is-cur',cur.title);
- curCr.title=cur.id+' · '+cur.title;
- tdCrumbs.append(curCr);
- // Body
- tdBody.replaceChildren();
- const hero=tdMk('section','td-hero');
- hero.append(tdMk('h2','td-hero-title',cur.title));
- const pills=tdMk('div','kc-pills');
- pills.append(tdMk('span','q-pill q-'+cur.quadrant,cur.quadrant_zh));
- pills.append(tdMk('span','kc-pill is-mod',cur.module));
- pills.append(tdMk('span','kc-date',cur.id));
- const d0=(cur.ts0||'').slice(5,10),d1=(cur.ts1||'').slice(5,10);
- if(d0)pills.append(tdMk('span','kc-date',d0===d1?d0:(d0+' ~ '+d1)));
+ chain.forEach(anc=>{tdCrumbs.append(tdMk('span','td-sep','›'));const ab=tdMk('button','td-crumb',anc.title);ab.type='button';ab.addEventListener('click',()=>openTaskDrawer(anc.id));tdCrumbs.append(ab);});
+ tdCrumbs.append(tdMk('span','td-sep','›'));tdCrumbs.append(tdMk('span','td-crumb is-cur',cur.title));
+ tdBody.replaceChildren();const hero=tdMk('section','td-hero');hero.append(tdMk('h2','td-hero-title',cur.title));
+ const pills=tdMk('div','kc-pills');pills.append(tdMk('span','st-pill st-'+cur.status,cur.status_short),tdMk('span','kc-pill is-mod',cur.module),tdMk('span','kc-date',cur.id));
  hero.append(pills);
  if((cur.effective_content||'').trim())hero.append(tdMk('p','td-hero-desc',cur.effective_content));
- if(cur.deliverables&&cur.deliverables.length){
-  const dw=tdMk('div','td-sub-delivs');
-  dw.append(tdMk('span','kc-deliv-lbl','交付物'));
-  cur.deliverables.forEach(d=>dw.append(tdDelivLink(d)));
-  hero.append(dw);}
+ if(cur.deliverables&&cur.deliverables.length){const dw=tdMk('div','td-sub-delivs');dw.append(tdMk('span','kc-deliv-lbl','交付物'));cur.deliverables.forEach(d=>dw.append(tdDelivLink(d)));hero.append(dw);}
  const acts=tdMk('div','td-hero-acts');
- if(cur.quadrant==='planned'){
-  acts.append(makeQuickBtn(cur.id,'done','✓ 已落地','is-approve',cur.id));
-  acts.append(makeQuickBtn(cur.id,'shelve','⏸ 暂未落地','is-reject',cur.id));
- }else if(cur.quadrant==='spike_done'){
-  acts.append(makeQuickBtn(cur.id,'promote','★ 设为对外交付','is-approve',cur.id));
- }else if(cur.quadrant==='delivered'){
-  acts.append(makeQuickBtn(cur.id,'demote','↩ 降为 Spike','',cur.id));
- }else{
-  acts.append(makeQuickBtn(cur.id,'replan','↻ 重新计划','',cur.id));
- }
- const ed=tdMk('button','td-act-btn','✎ 编辑');ed.type='button';
- ed.addEventListener('click',()=>openEditDialogForCard(document.getElementById(cur.id)));
+ acts.append(cur.status==='done'?makeQuickBtn(cur.id,'todo','↩ 退回待做','',cur.id):makeQuickBtn(cur.id,'done','✓ 标为已完成','is-approve',cur.id));
+ const ed=tdMk('button','td-act-btn','✎ 编辑');ed.type='button';ed.addEventListener('click',()=>openEditDialogForCard(document.getElementById(cur.id)));
  const ln=tdMk('a','td-act-btn','↗ 完整详情页');ln.href=encodeURIComponent(cur.id)+'.html';
- acts.append(ed,ln);
- hero.append(acts);
- tdBody.append(hero);
- // Subtasks section
+ acts.append(ed,ln);hero.append(acts);tdBody.append(hero);
  const shownKids=(cur.children_ids||[]).map(id=>WHY_TASKS[id]).filter(Boolean);
- const doneN=shownKids.filter(k=>k.status==='done').length;
- const sec=tdMk('section','td-sub-sec');
- const sh=tdMk('div','td-sub-head');
- const shl=tdMk('div','td-sub-head-l');
- shl.append(tdMk('h3','','子任务卡片 ('+shownKids.length+')'));
- if(shownKids.length)shl.append(tdMk('span','td-sub-prog','已落地 '+doneN+'/'+shownKids.length));
- const shr=tdMk('div','td-sub-head-r');
- const addBtn=tdMk('button','td-act-btn is-primary','+ 裂变子任务');addBtn.type='button';
- addBtn.addEventListener('click',()=>openAddChildDialog(cur.id,cur.unit));
- shr.append(addBtn);
- sh.append(shl,shr);
- sec.append(sh);
- if(!shownKids.length){
-  const emp=tdMk('div','td-empty');
-  emp.append(tdMk('div','','该卡片下暂无子任务卡片'));
-  const eb=tdMk('button','td-act-btn','+ 裂变子任务');eb.type='button';
-  eb.addEventListener('click',()=>openAddChildDialog(cur.id,cur.unit));
-  emp.append(eb);
-  sec.append(emp);
- }else{
-  const list=tdMk('div','td-sublist');
-  shownKids.forEach(sub=>{
-   const card=tdMk('article','td-subcard q-'+sub.quadrant);
-   card.addEventListener('click',e=>{
-    if(e.target.closest('button,a,input,select'))return;
-    openTaskDrawer(sub.id);});
-   const top=tdMk('div','td-sub-top');
-   top.append(tdMk('div','td-sub-title',sub.title));
-   top.append(tdMk('span','kc-date',sub.id));
-   card.append(top);
-   const sp=tdMk('div','kc-pills');
-   sp.append(tdMk('span','q-pill q-'+sub.quadrant,sub.quadrant_zh));
-   const nSub=childCount(sub);
-   if(nSub>0){
-    const nb=tdMk('button','kc-pill is-fork','⎇ 子任务 '+nSub+' →');nb.type='button';
-    nb.addEventListener('click',e=>{e.stopPropagation();openTaskDrawer(sub.id);});
-    sp.append(nb);}
-   card.append(sp);
-   if((sub.effective_content||'').trim())card.append(tdMk('p','td-sub-desc',sub.effective_content));
-   if(sub.deliverables&&sub.deliverables.length){
-    const sd=tdMk('div','td-sub-delivs');
-    sub.deliverables.forEach(d=>sd.append(tdDelivLink(d)));
-    card.append(sd);}
-   const foot=tdMk('div','td-sub-foot');
-   const fl=tdMk('div','td-sub-foot-l');
-   const enter=tdMk('button','td-act-btn','进入子卡 →');enter.type='button';
-   enter.addEventListener('click',e=>{e.stopPropagation();openTaskDrawer(sub.id);});
-   fl.append(enter);
-   const fr=tdMk('div','td-sub-foot-r');
-   if(sub.quadrant==='planned'){
-    fr.append(makeQuickBtn(sub.id,'done','✓ 已落地','is-approve',cur.id));
-   }else if(sub.quadrant==='spike_done'){
-    fr.append(makeQuickBtn(sub.id,'promote','★ 设为对外交付','is-approve',cur.id));
-   }
-   const editBtn=tdMk('button','td-act-btn','✎ 编辑');editBtn.type='button';
-   editBtn.addEventListener('click',e=>{e.stopPropagation();openEditDialogForCard(document.getElementById(sub.id));});
-   fr.append(editBtn);
-   foot.append(fl,fr);
-   card.append(foot);
-   list.append(card);});
-  sec.append(list);}
+ const sec=tdMk('section','td-sub-sec');const sh=tdMk('div','td-sub-head');const shl=tdMk('div','td-sub-head-l');
+ shl.append(tdMk('h3','','子卡 ('+shownKids.length+')'));
+ const addBtn=tdMk('button','td-act-btn is-primary','+ 裂变子卡');addBtn.type='button';addBtn.addEventListener('click',()=>openAddChildDialog(cur.id,cur.unit));
+ sh.append(shl,addBtn);sec.append(sh);
+ if(!shownKids.length){sec.append(tdMk('div','td-empty','暂无子卡'));}
+ else{const list=tdMk('div','td-sublist');shownKids.forEach(sub=>{
+  const card=tdMk('article','td-subcard st-'+sub.status);card.addEventListener('click',e=>{if(e.target.closest('button,a'))return;openTaskDrawer(sub.id);});
+  const top=tdMk('div','td-sub-top');top.append(tdMk('div','td-sub-title',sub.title),tdMk('span','kc-date',sub.id));card.append(top);
+  const sp=tdMk('div','kc-pills');sp.append(tdMk('span','st-pill st-'+sub.status,sub.status_short));card.append(sp);
+  if((sub.effective_content||'').trim())card.append(tdMk('p','td-sub-desc',sub.effective_content));
+  const foot=tdMk('div','td-sub-foot');const fl=tdMk('div','td-sub-foot-l');const enter=tdMk('button','td-act-btn','进入子卡 →');enter.type='button';enter.addEventListener('click',e=>{e.stopPropagation();openTaskDrawer(sub.id);});fl.append(enter);
+  const fr=tdMk('div','td-sub-foot-r');fr.append(sub.status==='done'?makeQuickBtn(sub.id,'todo','↩ 退回待做','',cur.id):makeQuickBtn(sub.id,'done','✓ 标为已完成','is-approve',cur.id));
+  foot.append(fl,fr);card.append(foot);list.append(card);});sec.append(list);}
  tdBody.append(sec);}
-function openTaskDrawer(tid){
- if(!WHY_TASKS[tid])return;
- drawerTaskId=tid;
- if(tdPanel){tdPanel.hidden=false;tdPanel.setAttribute('aria-hidden','false');}
- if(tdMask)tdMask.hidden=false;
- syncInspectingCard();
- renderTaskDrawer();}
-tdClose?.addEventListener('click',closeTaskDrawer);
-tdMask?.addEventListener('click',closeTaskDrawer);
-document.addEventListener('keydown',e=>{
- if(e.key==='Escape'&&drawerTaskId&&!document.querySelector('dialog[open]'))closeTaskDrawer();});
-document.querySelectorAll('.js-open-drawer').forEach(b=>b.addEventListener('click',e=>{
- e.stopPropagation();
- const card=b.closest('.kb-card');
- if(card)openTaskDrawer(card.dataset.id);}));
-document.querySelectorAll('.js-open-parent').forEach(b=>b.addEventListener('click',e=>{
- e.stopPropagation();
- openTaskDrawer(b.dataset.parent);}));
+function openTaskDrawer(tid){if(!WHY_TASKS[tid])return;drawerTaskId=tid;if(tdPanel){tdPanel.hidden=false;tdPanel.setAttribute('aria-hidden','false');}if(tdMask)tdMask.hidden=false;syncInspectingCard();renderTaskDrawer();}
+tdClose?.addEventListener('click',closeTaskDrawer);tdMask?.addEventListener('click',closeTaskDrawer);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawerTaskId&&!document.querySelector('dialog[open]'))closeTaskDrawer();});
+document.querySelectorAll('.js-open-drawer').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();const c=b.closest('.kb-card');if(c)openTaskDrawer(c.dataset.id);}));
+document.querySelectorAll('.js-open-parent').forEach(b=>b.addEventListener('click',e=>{e.stopPropagation();openTaskDrawer(b.dataset.parent);}));
 document.querySelectorAll('.kb-card').forEach(c=>c.addEventListener('click',e=>{
  if(e.target.closest('button,input,select,textarea,summary,details,.kc-deliv,.kc-acts,.kc-quick'))return;
- const titleLink=e.target.closest('a.kc-title');
- if(titleLink){
-  if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;
-  e.preventDefault();
-  openTaskDrawer(c.dataset.id);
-  return;}
- if(e.target.closest('a'))return;
- openTaskDrawer(c.dataset.id);}));
-try{
- const reopen=sessionStorage.getItem('whylog_open_drawer');
- if(reopen){sessionStorage.removeItem('whylog_open_drawer');if(WHY_TASKS[reopen])openTaskDrawer(reopen);}
-}catch(_){}
+ const tl=e.target.closest('a.kc-title');if(tl){if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();openTaskDrawer(c.dataset.id);return;}
+ if(e.target.closest('a'))return;openTaskDrawer(c.dataset.id);}));
+try{const reopen=sessionStorage.getItem('whylog_open_drawer');if(reopen){sessionStorage.removeItem('whylog_open_drawer');if(WHY_TASKS[reopen])openTaskDrawer(reopen);}}catch(_){}
 formTask?.addEventListener('submit',async e=>{
  e.preventDefault();
- try{
-  const unit=document.getElementById('task-col').value;
-  const title=document.getElementById('task-title').value.trim();
-  const tier=document.getElementById('task-tier').value;
-  const parent=document.getElementById('task-parent').value.trim();
-  const status=document.getElementById('task-status').value;
-  const content=document.getElementById('task-content').value.trim();
-  const deliverables=collectDelivs();
-  const note=document.getElementById('task-note').value.trim();
-  if(taskMode==='add'){
-   await api('/api/tasks',{title,unit,tier,parent,status,content,deliverables});
-   reloadKeepingDrawer(parent||drawerTaskId);
-  }else{
-   const body={title,unit,tier,parent,status,content,deliverables};
-   if(note)body.note=note;
-   await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',body);
-   reloadKeepingDrawer();
-  }
+ try{const unit=document.getElementById('task-col').value,title=document.getElementById('task-title').value.trim(),
+           parent=document.getElementById('task-parent').value.trim(),status=document.getElementById('task-status').value,
+           content=document.getElementById('task-content').value.trim(),deliverables=collectDelivs(),note=document.getElementById('task-note').value.trim();
+  if(taskMode==='add'){await api('/api/tasks',{title,unit,parent,status,content,deliverables});reloadKeepingDrawer(parent||drawerTaskId);}
+  else{const body={title,unit,parent,status,content,deliverables};if(note)body.note=note;await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',body);reloadKeepingDrawer();}
  }catch(err){document.getElementById('task-err').textContent=err.message;}});
 document.querySelectorAll('.js-quick-act').forEach(b=>b.addEventListener('click',async e=>{
- e.stopPropagation();
- const c=b.closest('.kb-card');
- try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/update',quickActPatch(b.dataset.act));reloadKeepingDrawer();}
- catch(err){alert(err.message);}}));
-document.getElementById('task-shelve-btn')?.addEventListener('click',async()=>{
- if(!taskId)return;
- try{await api('/api/tasks/'+encodeURIComponent(taskId)+'/update',{status:'shelved',tier:'spike'});reloadKeepingDrawer();}
- catch(err){document.getElementById('task-err').textContent=err.message;}});
-document.querySelectorAll('.js-shelve-task').forEach(b=>b.addEventListener('click',async e=>{
- e.stopPropagation();
- const c=b.closest('.kb-card');
- try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/update',{status:'shelved',tier:'spike'});reloadKeepingDrawer();}
- catch(err){alert(err.message);}}));
+ e.stopPropagation();const c=b.closest('.kb-card');
+ try{await api('/api/tasks/'+encodeURIComponent(c.dataset.id)+'/update',{status:b.dataset.act});reloadKeepingDrawer();}catch(err){alert(err.message);}}));
 let dragCardId='',dragColKey='';
-function clearDropMarks(){
- document.querySelectorAll('.kb-col').forEach(x=>x.classList.remove('drop-over','col-drop-left','col-drop-right'));}
+function clearDropMarks(){document.querySelectorAll('.kb-col').forEach(x=>x.classList.remove('drop-over','col-drop-left','col-drop-right'));}
 document.querySelectorAll('.kb-card[draggable="true"]').forEach(c=>{
- c.addEventListener('dragstart',e=>{e.stopPropagation();dragCardId=c.dataset.id;dragColKey='';
-  c.classList.add('is-dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',dragCardId);});
+ c.addEventListener('dragstart',e=>{e.stopPropagation();dragCardId=c.dataset.id;dragColKey='';c.classList.add('is-dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',dragCardId);});
  c.addEventListener('dragend',()=>{dragCardId='';c.classList.remove('is-dragging');clearDropMarks();});});
 document.querySelectorAll('.kb-col[data-kind="stage"] .kb-head[draggable="true"]').forEach(h=>{
- h.addEventListener('dragstart',e=>{
-  if(e.target.closest('button')){e.preventDefault();return;}
-  const col=h.closest('.kb-col');dragColKey=col.dataset.key;dragCardId='';
-  col.classList.add('is-col-dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',dragColKey);});
- h.addEventListener('dragend',()=>{dragColKey='';
-  document.querySelectorAll('.kb-col.is-col-dragging').forEach(x=>x.classList.remove('is-col-dragging'));
-  clearDropMarks();});});
+ h.addEventListener('dragstart',e=>{if(e.target.closest('button')){e.preventDefault();return;}const col=h.closest('.kb-col');dragColKey=col.dataset.key;dragCardId='';col.classList.add('is-col-dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',dragColKey);});
+ h.addEventListener('dragend',()=>{dragColKey='';document.querySelectorAll('.kb-col.is-col-dragging').forEach(x=>x.classList.remove('is-col-dragging'));clearDropMarks();});});
 document.querySelectorAll('.kb-col').forEach(col=>{
  col.addEventListener('dragover',e=>{
   if(dragCardId){e.preventDefault();col.classList.add('drop-over');return;}
-  if(dragColKey&&col.dataset.kind==='stage'&&col.dataset.key!==dragColKey){
-   e.preventDefault();
-   const r=col.getBoundingClientRect(),left=e.clientX<r.left+r.width/2;
-   col.classList.toggle('col-drop-left',left);
-   col.classList.toggle('col-drop-right',!left);}});
- col.addEventListener('dragleave',e=>{
-  if(!col.contains(e.relatedTarget))col.classList.remove('drop-over','col-drop-left','col-drop-right');});
+  if(dragColKey&&col.dataset.kind==='stage'&&col.dataset.key!==dragColKey){e.preventDefault();const r=col.getBoundingClientRect(),left=e.clientX<r.left+r.width/2;col.classList.toggle('col-drop-left',left);col.classList.toggle('col-drop-right',!left);}});
+ col.addEventListener('dragleave',e=>{if(!col.contains(e.relatedTarget))col.classList.remove('drop-over','col-drop-left','col-drop-right');});
  col.addEventListener('drop',async e=>{
-  e.preventDefault();
-  const isLeft=col.classList.contains('col-drop-left');
-  clearDropMarks();
-  if(dragCardId){
-   const tid=dragCardId;dragCardId='';
-   const body=col.dataset.kind==='quadrant'?quadTarget(col.dataset.quad):
-              (col.dataset.kind==='stage'?{unit:col.dataset.key}:{unit:'misc'});
-   try{await api('/api/tasks/'+encodeURIComponent(tid)+'/update',body);location.reload();}
-   catch(err){alert(err.message);}
-   return;}
-  if(dragColKey&&col.dataset.kind==='stage'&&col.dataset.key!==dragColKey){
-   const src=dragColKey,dst=col.dataset.key;dragColKey='';
-   const keys=[...document.querySelectorAll('.kb-col[data-kind="stage"]')].map(x=>x.dataset.key);
-   const filtered=keys.filter(k=>k!==src);
-   const di=filtered.indexOf(dst);
-   if(di<0)return;
-   filtered.splice(isLeft?di:di+1,0,src);
-   if(filtered.join('\n')===keys.join('\n'))return;
-   try{await api('/api/stages',{action:'reorder',keys:filtered});location.reload();}
-   catch(err){alert(err.message);}}});});
+  e.preventDefault();const isLeft=col.classList.contains('col-drop-left');clearDropMarks();
+  if(dragCardId){const tid=dragCardId;dragCardId='';const body=col.dataset.kind==='delivery'?{status:col.dataset.st}:(col.dataset.kind==='stage'?{unit:col.dataset.key}:{unit:'misc'});
+   try{await api('/api/tasks/'+encodeURIComponent(tid)+'/update',body);location.reload();}catch(err){alert(err.message);}return;}
+  if(dragColKey&&col.dataset.kind==='stage'&&col.dataset.key!==dragColKey){const src=dragColKey,dst=col.dataset.key;dragColKey='';
+   const keys=[...document.querySelectorAll('.kb-col[data-kind="stage"]')].map(x=>x.dataset.key);const filtered=keys.filter(k=>k!==src);const di=filtered.indexOf(dst);if(di<0)return;
+   filtered.splice(isLeft?di:di+1,0,src);if(filtered.join('\\n')===keys.join('\\n'))return;
+   try{await api('/api/stages',{action:'reorder',keys:filtered});location.reload();}catch(err){alert(err.message);}}});});
 </script>"""
 
 def esc(v) -> str:
@@ -2345,53 +1537,32 @@ def _page(title: str, header: str, body: str, wrap_cls: str = "", footer: str = 
 
 def task_page(task: dict, tasks: dict, stages: list | None = None) -> str:
     tid, st = task["id"], task["status"]
-    tier = task.get("tier") or DEFAULT_TIER
-    quad = task_quadrant(st, tier)
     mod_label = _module_label(task, stages or [])
     parent_html = ""
     if task.get("parent"):
-        if task["parent"] in tasks:
-            parent_html = (f' <span class="meta">父任务 '
-                           f'<a href="{esc(task["parent"])}.html">{esc(task["parent"])}</a></span>')
-        else:
-            parent_html = f' <span class="meta">父任务 {esc(task["parent"])}</span>'
+        parent_html = (f' <span class="meta">父任务 <a href="{esc(task["parent"])}.html">{esc(task["parent"])}</a></span>'
+                       if task["parent"] in tasks else f' <span class="meta">父任务 {esc(task["parent"])}</span>')
     header = (
         f'<h1>{esc(task["title"])}</h1>'
         f'<div class="kc-pills" style="margin-top:4px">'
-        f'<span class="q-pill q-{quad}" title="象限">{esc(QUADRANT_ZH[quad])}</span>'
-        f'<span class="tier-pill tier-{tier}" title="交付边界">{esc(TIER_ZH.get(tier, tier))}</span>'
+        f'<span class="st-pill st-{st}" title="状态">{esc(STATUS_ZH.get(st, st))}</span>'
         f'<span class="kc-pill is-mod" title="所属模块">{esc(mod_label)}</span>'
-        f'<span class="meta">{esc(tid)} · {esc(task["unit"])}'
-        f' · {esc(task["ts0"])} ~ {esc(task["ts1"])}{parent_html}</span></div>')
-
+        f'<span class="meta">{esc(tid)} · {esc(task["unit"])} · {esc(task["ts0"])} ~ {esc(task["ts1"])}{parent_html}</span></div>')
     parts: list[str] = []
     if (task.get("content") or "").strip():
         parts.append(f'<h2>内容</h2><div class="card" style="white-space:pre-line">{esc(task["content"])}</div>')
-
     delivs = _effective_deliverables(task)
     if delivs:
-        d_links = "".join(_deliverable_link_html(d) for d in delivs)
-        parts.append(f'<h2>交付物链接</h2><div class="card"><div class="deliv-list">{d_links}</div></div>')
-
-    children = sorted(
-        [sub for sub in tasks.values() if sub.get("parent") == tid],
-        key=lambda x: (x["ts1"], x["id"]),
-        reverse=True,
-    )
+        parts.append(f'<h2>交付物链接</h2><div class="card"><div class="deliv-list">{"".join(_deliverable_link_html(d) for d in delivs)}</div></div>')
+    children = sorted([sub for sub in tasks.values() if sub.get("parent") == tid], key=lambda x: (x["ts1"], x["id"]), reverse=True)
     if children:
-        c_rows = []
-        for sub in children:
-            sub_tr = sub.get("tier") or DEFAULT_TIER
-            sub_st = sub["status"]
-            sub_q = task_quadrant(sub_st, sub_tr)
-            c_rows.append(
-                f'<div class="ev">'
-                f'<span class="q-pill q-{sub_q}">{esc(QUADRANT_ZH[sub_q])}</span> '
-                f'<a href="{esc(sub["id"])}.html"><b>{esc(sub["title"])}</b></a> '
-                f'<span class="meta">{esc(sub["id"])} · {esc(sub["unit"])}</span></div>'
-            )
-        parts.append(f'<h2>衍生子任务（{len(children)}）</h2><div class="card">{"".join(c_rows)}</div>')
-
+        c_rows = [
+            f'<div class="ev"><span class="st-pill st-{sub["status"]}">{esc(STATUS_SHORT_ZH.get(sub["status"], sub["status"]))}</span> '
+            f'<a href="{esc(sub["id"])}.html"><b>{esc(sub["title"])}</b></a> '
+            f'<span class="meta">{esc(sub["id"])} · {esc(sub["unit"])}</span></div>'
+            for sub in children
+        ]
+        parts.append(f'<h2>衍生子卡（{len(children)}）</h2><div class="card">{"".join(c_rows)}</div>')
     parts.append('<h2>契约</h2><div class="grid">' + "".join(
         f'<div class="card"><div class="meta">{zh}</div><div>{esc(task["contract"].get(k) or "—")}</div></div>'
         for zh, k in (("目的", "purpose"), ("输入", "input"), ("动作", "action"), ("输出", "output"))
@@ -2585,19 +1756,14 @@ def load_wordlists(repo_root: Path) -> dict:
 
 def check_gates(ev: dict, wordlists: dict, raw: bool, user_approved: bool = False) -> None:
     """Entry gates on the single write chokepoint: reject trivial-change events
-    (bypass with --raw), reject unattested agent decisions and agent promotions
-    to tier='deliverable' (rulings and delivery adoption belong to the human), warn on
-    jargon (discipline: plain words first)."""
+    (bypass with --raw), reject unattested agent decisions (rulings belong to
+    the human), and warn on jargon (discipline: plain words first)."""
     text = " ".join(str(v) for k, v in ev.items()
                     if k in ("title", "purpose", "content", "text", "rationale", "note") and v)
     if not raw:
         if ev["type"] == "decision" and ev.get("by") != "human" and not user_approved:
             raise SystemExit("[why] 裁决权在用户：agent 记 decision 须 --user-approved"
                              "（见证用户已在对话中明确拍板）；模型自拟结论请记 finding/note，勿定案")
-        if ev["type"] in ("task.new", "task.update", "status") and ev.get("tier") == "deliverable":
-            if ev.get("by") != "human" and not user_approved:
-                raise SystemExit("[why] 晋升权在用户：agent 设为对外交付（tier=deliverable）须 --user-approved"
-                                 "（见证用户已明确拍板）；默认内部探索请用 tier=spike")
         trivial = wordlists.get("trivial", [])
         if trivial and not any(w in text for w in NUDGE_WORDS):
             hits = [w for w in trivial if w in text]
@@ -2614,10 +1780,8 @@ def event_preview(e: dict) -> str:
     if e["type"] == "decision":
         return f'{e.get("chosen", "")} — {e.get("rationale", "")}'
     if e["type"] == "status":
-        st = _norm_status(e.get("state", ""))
+        st = str(e.get("state", ""))
         p = STATUS_ZH.get(st, st)
-        if e.get("tier"):
-            p = f"{TIER_SHORT_ZH.get(e['tier'], e['tier'])} · {p}"
         return f'{p}（{e["note"]}）' if e.get("note") else p
     if e["type"] == "option":
         return f'{e.get("option_id", "")} · {e.get("text", "")}'
@@ -2720,29 +1884,19 @@ def task_node(t: dict, tasks: dict) -> str:
     return f"<li><details>{summary}{body}</details></li>"
 
 def index_page(tasks: dict, stages: list, goal: str = "") -> str:
-    """Four-quadrant project asset Kanban board: module view & four-quadrant view,
-    with one-click quadrant actions and inline CRUD. Cards T-*.html keep deep dives."""
     all_tasks = list(tasks.values())
-    quad_counts = {
-        q: sum(1 for t in all_tasks if task_quadrant(t["status"], t.get("tier") or DEFAULT_TIER) == q)
-        for q in QUADRANTS
-    }
+    counts = {s: sum(1 for t in all_tasks if t["status"] == s) for s in STATUSES}
     chips = "".join(
-        f'<button class="s-count" type="button" data-quad="{q}" title="点击只看「{QUADRANT_ZH[q]}」">'
-        f'<i class="sdot" style="background:{QUADRANT_DOT[q]}"></i>{QUADRANT_ZH[q]} {quad_counts[q]}</button>'
-        for q in QUADRANTS)
-    header = "<h1>项目全景看板</h1>"
+        f'<button class="s-count" type="button" data-st="{s}" title="点击只看「{STATUS_ZH[s]}」">'
+        f'<i class="sdot" style="background:{STATUS_DOT[s]}"></i>{STATUS_ZH[s]} {counts[s]}</button>'
+        for s in STATUSES)
+    header = "<h1>任务看板</h1>"
     if goal:
         header += f'<div class="goal">{esc(goal)}</div>'
     header += f'<div class="s-counts">{chips}</div>'
-    body = (bar_html(quad_counts=quad_counts)
-            + kanban_board(tasks, stages)
-            + quadrant_board_html()
-            + _task_drawer_html(tasks, stages)
-            + _edit_dialogs_html(stages)
-            + SCRIPT)
+    body = (bar_html(counts=counts) + kanban_board(tasks, stages) + status_board_html()
+            + _task_drawer_html(tasks, stages) + _edit_dialogs_html(stages) + SCRIPT)
     return _page("index", header, body, wrap_cls="board-page")
-
 
 def _repo_for(root: Path) -> Path:
     parent = root.parent
@@ -2760,9 +1914,7 @@ def tasks_snapshot_file(root: Path) -> Path:
 
 
 def render_tasks_snapshot_json(tasks: dict, stages: list) -> str:
-    """Render deterministic consolidated JSON snapshot (.whylog/tasks.json)
-    for programs and AI agents from .whylog/chain.jsonl."""
-    tier_rank = {k: i for i, k in enumerate(TIERS)}
+    status_rank = {k: i for i, k in enumerate(STATUSES)}
     children_map: dict[str, list[dict]] = {}
     for t in tasks.values():
         par = t.get("parent")
@@ -2770,93 +1922,36 @@ def render_tasks_snapshot_json(tasks: dict, stages: list) -> str:
             children_map.setdefault(par, []).append(t)
     for kids in children_map.values():
         kids.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
-
-    ordered = sorted(
-        tasks.values(),
-        key=lambda t: (tier_rank.get(t.get("tier") or DEFAULT_TIER, len(TIERS)),),
-    )
-    # Deterministic secondary sort: newest ts1 / id first within each tier
-    by_tier_list: list[dict] = []
-    for k in TIERS:
-        grp = [t for t in ordered if (t.get("tier") or DEFAULT_TIER) == k]
+    ordered = sorted(tasks.values(), key=lambda t: (status_rank.get(t["status"], len(STATUSES)),))
+    by_status_list: list[dict] = []
+    for st in STATUSES:
+        grp = [t for t in ordered if t["status"] == st]
         grp.sort(key=lambda x: (x["ts1"], x["id"]), reverse=True)
-        by_tier_list.extend(grp)
-
-    items: list[dict] = []
-    for t in by_tier_list:
+        by_status_list.extend(grp)
+    items = []
+    for t in by_status_list:
         tid = t["id"]
-        tr = t.get("tier") or DEFAULT_TIER
         decs = [e for e in t["events"] if e["type"] == "decision"]
         superseded = {d.get("supersedes") for d in decs if d.get("supersedes")}
-        active_decs = []
-        for d in decs:
-            if d["ts"] in superseded:
-                continue
-            entry = {
-                "ts": d["ts"],
-                "chosen": d.get("chosen", ""),
-                "rationale": d.get("rationale", ""),
-            }
-            if d.get("paper_line"):
-                entry["paper_line"] = d["paper_line"]
-            if d.get("system_line"):
-                entry["system_line"] = d["system_line"]
-            active_decs.append(entry)
-
+        active_decs = [{k: d[k] for k in ("ts", "chosen", "rationale", "paper_line", "system_line") if d.get(k) or k in ("ts", "chosen", "rationale")}
+                       for d in decs if d["ts"] not in superseded]
         items.append({
-            "id": tid,
-            "title": t["title"],
-            "quadrant": task_quadrant(t["status"], tr),
-            "tier": tr,
-            "status": t["status"],
-            "unit": t["unit"],
-            "module": _module_label(t, stages),
-            "parent": t.get("parent"),
-            "children": [
-                {
-                    "id": sub["id"],
-                    "title": sub["title"],
-                    "tier": sub.get("tier") or DEFAULT_TIER,
-                    "status": sub["status"],
-                    "quadrant": task_quadrant(sub["status"], sub.get("tier") or DEFAULT_TIER),
-                }
-                for sub in children_map.get(tid, [])
-            ],
-            "content": _effective_content_text(t),
-            "deliverables": _effective_deliverables(t),
-            "decisions": active_decs,
-            "ts0": t["ts0"],
-            "ts1": t["ts1"],
+            "id": tid, "title": t["title"], "status": t["status"], "unit": t["unit"],
+            "module": _module_label(t, stages), "parent": t.get("parent"),
+            "children": [{"id": s["id"], "title": s["title"], "status": s["status"]} for s in children_map.get(tid, [])],
+            "content": _effective_content_text(t), "deliverables": _effective_deliverables(t),
+            "decisions": active_decs, "ts0": t["ts0"], "ts1": t["ts1"],
         })
-
     all_t = list(tasks.values())
     payload = {
-        "schema_version": 2,
-        "generated_from": "chain.jsonl",
+        "schema_version": 3, "generated_from": "chain.jsonl",
         "generated_at": max((t["ts1"] for t in all_t), default=""),
-        "policy": {
-            "delivered": "status=done + tier=deliverable: formally adopted deliverables safe for external reporting.",
-            "spike_done": "status=done + tier=spike: completed internally for reference, not external delivery.",
-            "planned": "status=planned: planned work not yet completed.",
-            "shelved": "status=shelved: explored or discussed ideas not pursued / shelved.",
-        },
-        "counts": {
-            "total": len(tasks),
-            "by_quadrant": {
-                q: sum(1 for t in all_t if task_quadrant(t["status"], t.get("tier") or DEFAULT_TIER) == q)
-                for q in QUADRANTS
-            },
-            "by_status": {s: sum(1 for t in all_t if t["status"] == s) for s in STATUSES},
-            "by_tier": {k: sum(1 for t in all_t if (t.get("tier") or DEFAULT_TIER) == k) for k in TIERS},
-        },
-        "stages": [
-            {"key": str(r[0]), "label": str(r[1]), "question": str(r[2]) if len(r) > 2 else ""}
-            for r in stages
-        ],
+        "policy": {"todo": "计划要做，尚未完成", "done": "已完成"},
+        "counts": {"total": len(tasks), "by_status": {s: sum(1 for t in all_t if t["status"] == s) for s in STATUSES}},
+        "stages": [{"key": str(r[0]), "label": str(r[1]), "question": str(r[2]) if len(r) > 2 else ""} for r in stages],
         "tasks": items,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-
 
 def render_views(root: Path) -> list[Path]:
     view = root / "view"
@@ -2899,13 +1994,10 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     s.add_argument("--unit", required=True)
     for k in ("parent", "purpose", "input", "action", "output", "content"):
         s.add_argument(f"--{k.replace('_', '-')}")
-    s.add_argument("--state", choices=STATUSES, help="initial status (default: planned)")
+    s.add_argument("--state", choices=STATUSES, default=None,
+                   help="status: todo(默认·待做) | done(已完成)")
     s.add_argument("--deliverable", action="append", dest="deliverables",
                    help="交付物链接，格式：名称|路径或URL 或直接填路径/URL，可重复")
-    s.add_argument("--tier", choices=TIERS, default=None, dest="tier",
-                   help="交付边界：spike(默认·内部探索) | deliverable(对外交付·agent须--user-approved)")
-    s.add_argument("--user-approved", action="store_true", dest="user_approved",
-                   help="attest explicit user approval when creating directly as tier=deliverable")
     with_by(s)
 
     s = at.add_parser("update")
@@ -2922,10 +2014,7 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
                    help="交付物链接，格式：名称|路径或URL 或直接填路径/URL，可重复（替换原列表）")
     s.add_argument("--clear-deliverables", action="store_true", dest="clear_deliverables",
                    help="清空交付物列表")
-    s.add_argument("--tier", choices=TIERS, dest="tier",
-                   help="交付边界：spike | deliverable(agent须--user-approved)")
-    s.add_argument("--user-approved", action="store_true", dest="user_approved",
-                   help="attest explicit user approval when promoting to tier=deliverable")
+
     with_by(s)
 
     for name in ("obs", "finding"):
@@ -2975,10 +2064,6 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     s.add_argument("--state", required=True, choices=STATUSES)
     s.add_argument("--note")
     s.add_argument("--method-doc", help="doc anchor, e.g. docs/2-resilience/x.md#sec")
-    s.add_argument("--tier", choices=TIERS, dest="tier",
-                   help="update delivery boundary: spike | deliverable(agent须--user-approved)")
-    s.add_argument("--user-approved", action="store_true", dest="user_approved",
-                   help="attest explicit user approval when setting tier=deliverable")
     with_by(s)
 
     s = at.add_parser("note")
@@ -2987,14 +2072,14 @@ def build_add_parser(add: argparse.ArgumentParser) -> None:
     with_by(s)
 
 PAYLOAD_KEYS = {
-    "update": ("title", "unit", "parent", "tier", "purpose", "input", "action", "output", "content"),
+    "update": ("title", "unit", "parent", "purpose", "input", "action", "output", "content"),
     "obs": ("text", "evidence"),
     "finding": ("text", "evidence", "kind"),
     "option": ("option_id", "text", "effect", "cost", "ref"),
     "decision": ("chosen", "rationale", "paper_line", "system_line", "supersedes"),
     "impact": ("text",),
     "link": ("to", "why"),
-    "status": ("state", "note", "method_doc", "tier"),
+    "status": ("state", "note", "method_doc"),
     "note": ("text",),
 }
 
@@ -3012,8 +2097,7 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
     if args.etype == "task":
         task_id = next_task_id(root, ts)
         ev = {"ts": ts, "by": args.by, "task": task_id, "type": "task.new",
-              "title": args.title, "unit": args.unit,
-              "tier": getattr(args, "tier", None) or DEFAULT_TIER}
+              "title": args.title, "unit": args.unit}
         for k in ("parent", "purpose", "input", "action", "output", "content"):
             v = getattr(args, k, None)
             if v:
@@ -3051,10 +2135,13 @@ def _run_add_locked(root: Path, args: argparse.Namespace) -> None:
     repo = _repo_for(root)
     check_gates(ev, load_wordlists(repo), getattr(args, "raw", False),
                 getattr(args, "user_approved", False))
-    append_event(root, ev)
-    if args.etype == "task" and getattr(args, "state", None) and args.state != "planned":
-        append_event(root, {"ts": ts, "by": args.by, "task": task_id,
-                            "type": "status", "state": args.state})
+    init_st = getattr(args, "state", None) or DEFAULT_STATUS
+    if args.etype == "task" and init_st != DEFAULT_STATUS:
+        sev = {"ts": ts, "by": args.by, "task": task_id, "type": "status", "state": init_st}
+        append_event(root, ev)
+        append_event(root, sev)
+    else:
+        append_event(root, ev)
     render_views(root)
     inner_git_commit(root, f"{ev['type']} {task_id}")
     _update_runlog_marker(repo, root)
@@ -3163,15 +2250,7 @@ def create_server(root: Path, host: str = "127.0.0.1", port: int = 8765) -> Thre
                         if not v:
                             return default
                         return v in ("1", "true", "yes", "on")
-                    items = list_tasks(
-                        root,
-                        quadrant=(qs.get("quadrant") or [None])[0],
-                        status=(qs.get("status") or [None])[0],
-                        tier=(qs.get("tier") or [None])[0],
-                        unit=(qs.get("unit") or [None])[0],
-                        include_done=_qflag("include_done", True),
-                        include_shelved=_qflag("include_shelved", True),
-                    )
+                    items = list_tasks(root, status=(qs.get("status") or [None])[0], unit=(qs.get("unit") or [None])[0])
                     self._send_json(200, {"ok": True, "tasks": items})
                 except ValueError as e:
                     self._send_json(400, {"error": str(e)})
@@ -3215,14 +2294,7 @@ def create_server(root: Path, host: str = "127.0.0.1", port: int = 8765) -> Thre
                     task_ids = body.get("task_ids")
                     if not isinstance(task_ids, list) or not task_ids:
                         raise ValueError("task_ids 必须是非空列表")
-                    updated = batch_update_tasks(
-                        root,
-                        task_ids,
-                        status=body.get("status"),
-                        tier=body.get("tier"),
-                        note=str(body.get("note") or ""),
-                        by="human",
-                    )
+                    updated = batch_update_tasks(root, task_ids, status=body.get("status"), note=str(body.get("note") or ""), by="human")
                     self._send_json(200, {"ok": True, "updated_ids": updated})
                     return
                 m = re.fullmatch(r"/api/tasks/([^/]+)/update", path)
@@ -3247,19 +2319,10 @@ def _api_create_task(root: Path, body: dict) -> str:
     if not title:
         raise ValueError("标题不能为空")
     unit = str(body.get("unit") if body.get("unit") is not None else "misc").strip() or "misc"
-    tier = _norm_tier(body.get("tier"), default=DEFAULT_TIER)
-    status = _norm_status(str(body.get("status") or "planned").strip())
-    if status not in STATUSES:
-        raise ValueError(f"非法状态：{status}")
+    status = _norm_status(str(body.get("status") or DEFAULT_STATUS).strip())
     by = str(body.get("by") or "human").strip() or "human"
-    user_approved = bool(body.get("user_approved", False))
-    if tier == "deliverable" and by != "human" and not user_approved:
-        raise ValueError("晋升权在用户：agent 直接创建 tier=deliverable（对外交付）须 user_approved=True；请默认用 tier=spike")
     parent = str(body.get("parent") or "").strip()
-    contract = {
-        ck: str(body.get(ck) or "").strip()
-        for ck in ("purpose", "input", "action", "output")
-    }
+    contract = {ck: str(body.get(ck) or "").strip() for ck in ("purpose", "input", "action", "output")}
     content = str(body.get("content") or "").strip()
     delivs = [_parse_deliverable(d) for d in (body.get("deliverables") or [])]
     lock = _acquire_add_lock(root)
@@ -3270,9 +2333,7 @@ def _api_create_task(root: Path, body: dict) -> str:
                 raise ValueError(f"未知父任务：{parent}")
         ts = now_ts()
         task_id = next_task_id(root, ts)
-        ev = {"ts": ts, "by": by,
-              "task": task_id, "type": "task.new",
-              "title": title, "unit": unit, "tier": tier}
+        ev = {"ts": ts, "by": by, "task": task_id, "type": "task.new", "title": title, "unit": unit}
         if parent:
             ev["parent"] = parent
         for ck, val in contract.items():
@@ -3283,9 +2344,8 @@ def _api_create_task(root: Path, body: dict) -> str:
         if delivs:
             ev["deliverables"] = delivs
         append_event(root, ev)
-        if status != "planned":
-            append_event(root, {"ts": ts, "by": ev["by"], "task": task_id,
-                                "type": "status", "state": status})
+        if status != DEFAULT_STATUS:
+            append_event(root, {"ts": ts, "by": by, "task": task_id, "type": "status", "state": status})
         render_views(root)
         inner_git_commit(root, f"task.new {task_id}")
         return task_id
@@ -3294,16 +2354,10 @@ def _api_create_task(root: Path, body: dict) -> str:
 
 
 def _api_update_task(root: Path, task_id: str, body: dict) -> None:
-    contract = {
-        ck: body[ck]
-        for ck in ("purpose", "input", "action", "output")
-        if ck in body and body[ck] is not None
-    }
+    contract = {ck: body[ck] for ck in ("purpose", "input", "action", "output") if ck in body and body[ck] is not None}
     update_task(
-        root,
-        task_id,
+        root, task_id,
         status=body.get("status"),
-        tier=body.get("tier"),
         title=body.get("title") if "title" in body else None,
         unit=body.get("unit") if "unit" in body else None,
         parent=body.get("parent") if "parent" in body else None,
@@ -3312,9 +2366,7 @@ def _api_update_task(root: Path, task_id: str, body: dict) -> None:
         contract=contract or None,
         note=str(body.get("note") or ""),
         by="human",
-        user_approved=True,
     )
-
 
 def run_serve(root: Path, args: argparse.Namespace) -> None:
     try:
@@ -3490,30 +2542,17 @@ def _brief_summary_text(root: Path, repo: Path) -> str:
     if chain_file(root).exists():
         tasks = build_tasks(load_events(root))
         all_t = list(tasks.values())
-        qc = {
-            q: sum(1 for t in all_t if task_quadrant(t["status"], t.get("tier") or DEFAULT_TIER) == q)
-            for q in QUADRANTS
-        }
-        planned = sorted(
-            [t for t in all_t if t["status"] == "planned"],
-            key=lambda x: x["ts1"],
-            reverse=True,
-        )
         if all_t:
-            lines.append(
-                f"[why] 项目全景：正式交付 {qc['delivered']} / 探索已完成 {qc['spike_done']} / "
-                f"计划要做 {qc['planned']} / 想过未落地 {qc['shelved']}（"
-                "对外汇报仅纳入「正式交付 / tier=deliverable」，Spike 探索不对外）"
-            )
-            for t in planned[:5]:
-                lines.append(
-                    f"- [计划要做] {t['title']}（{t['id']}）单位 {t['unit']} 最后活动 {t['ts1']}"
-                )
+            todo_t = [t for t in all_t if t["status"] == "todo"]
+            d_cnt = sum(1 for t in all_t if t["status"] == "done")
+            lines.append(f"[why] 任务概览：待做 {len(todo_t)} / 已完成 {d_cnt}")
+            sample = sorted(todo_t if todo_t else all_t, key=lambda x: x["ts1"], reverse=True)[:5]
+            for t in sample:
+                lines.append(f"- [{STATUS_SHORT_ZH[t['status']]}] {t['title']}（{t['id']}）单位 {t['unit']} {t['ts1']}")
     lines += _runlog_drift(repo, root)
     return "\n".join(lines)
 
 def run_brief(root: Path) -> None:
-    """Four-quadrant summary + planned items + RUNLOG drift."""
     text = _brief_summary_text(root, _repo_for(root))
     if text:
         print(text)
@@ -3711,63 +2750,19 @@ def run_doctor(root: Path, repo_root: Path) -> None:
         except json.JSONDecodeError as e:
             fail(f"tasks.json invalid JSON ({e}) -- run `render` to regenerate")
 
-    if cf.exists():
-        try:
-            tasks = build_tasks(load_events(root))
-        except SystemExit:
-            tasks = {}
-        mismatches: list[str] = []
-        file_tiers: dict[str, dict[str, list[str]]] = {}
-        for tid, t in tasks.items():
-            tr = t.get("tier") or DEFAULT_TIER
-            if t["status"] == "shelved":
-                continue
-            for d in _effective_deliverables(t):
-                url = str(d.get("url") or "")
-                if url.startswith(("http://", "https://")):
-                    continue
-                norm = "/" + url.lstrip("./").replace("\\", "/")
-                if tr == "deliverable" and any(seg in norm for seg in ("/spikes/", "/rfc/", "/archive/")):
-                    mismatches.append(f"{tid} (tier=deliverable) links non-delivery path {url}")
-                file_tiers.setdefault(norm.lstrip("/"), {}).setdefault(tr, []).append(tid)
-        if mismatches:
-            for msg in mismatches[:8]:
-                warn(f"tier/path mismatch: {msg}")
-        else:
-            ok("tier/path consistency: no deliverable->spikes/rfc/archive mismatches")
-
-        cross_tier = [
-            (fp, tm) for fp, tm in sorted(file_tiers.items())
-            if len(tm) > 1
-        ]
-        if cross_tier:
-            for fp, tm in cross_tier[:8]:
-                desc = ", ".join(f"{k}:{','.join(v)}" for k, v in sorted(tm.items()))
-                warn(f"cross-tier deliverable sharing: {fp} ({desc}) -- split file by delivery boundary")
-        else:
-            ok("deliverable isolation: no local file shared across deliverable/spike tiers")
-
     print(f"[why] doctor: {'FAIL' if fails else 'PASS'}" + (f" ({fails} failing)" if fails else ""))
     if fails:
         raise SystemExit(1)
 
 
 def _print_task_brief(t: dict) -> None:
-    quad = t.get("quadrant") or task_quadrant(t["status"], t.get("tier") or DEFAULT_TIER)
-    print(f"- [{QUADRANT_ZH.get(quad, quad)}] {t['title']} ({t['id']}) · {t['module']} · {t['ts1']}")
+    st = t["status"]
+    print(f"- [{STATUS_SHORT_ZH.get(st, st)}] {t['title']} ({t['id']}) · {t['module']} · {t['ts1']}")
 
 
 def _run_ls(root: Path, args: argparse.Namespace) -> None:
     try:
-        items = list_tasks(
-            root,
-            quadrant=args.quadrant,
-            status=args.status,
-            tier=args.tier,
-            unit=args.unit,
-            include_done=True,
-            include_shelved=True,
-        )
+        items = list_tasks(root, status=args.status, unit=args.unit)
     except ValueError as e:
         raise SystemExit(f"[why] {e}")
     if args.json:
@@ -3778,39 +2773,6 @@ def _run_ls(root: Path, args: argparse.Namespace) -> None:
         return
     for t in items:
         _print_task_brief(t)
-
-
-def _run_delivery(root: Path, args: argparse.Namespace) -> None:
-    try:
-        items = list_tasks(
-            root,
-            quadrant=args.quadrant,
-            tier=args.tier,
-            include_done=True,
-            include_shelved=True,
-        )
-    except ValueError as e:
-        raise SystemExit(f"[why] {e}")
-    grouped: dict[str, list[dict]] = {q: [] for q in QUADRANTS}
-    for it in items:
-        q = it.get("quadrant") or task_quadrant(it["status"], it.get("tier") or DEFAULT_TIER)
-        grouped.setdefault(q, []).append(it)
-    if args.json:
-        print(json.dumps({"counts": {q: len(v) for q, v in grouped.items()}, "by_quadrant": grouped},
-                         ensure_ascii=False, indent=2))
-        return
-    wanted = [x.strip().lower() for x in args.quadrant.split(",")] if args.quadrant else list(QUADRANTS)
-    for q in QUADRANTS:
-        if q not in wanted:
-            continue
-        grp = grouped[q]
-        print(f"=== {QUADRANT_ZH[q]} ({len(grp)}) ===")
-        if not grp:
-            print("  (none)")
-            continue
-        for t in grp:
-            delivs = ", ".join(d["url"] for d in t["deliverables"]) if t["deliverables"] else "—"
-            print(f"  - {t['title']} ({t['id']}) · {t['module']} | 交付物: {delivs}")
 
 
 def _run_show(root: Path, args: argparse.Namespace) -> None:
@@ -3830,122 +2792,53 @@ def _run_show(root: Path, args: argparse.Namespace) -> None:
 
 def _run_done(root: Path, args: argparse.Namespace) -> None:
     try:
-        contract = {
-            ck: getattr(args, ck)
-            for ck in ("purpose", "input", "action", "output")
-            if getattr(args, ck, None)
-        }
-        detail = complete_task(
-            root,
-            args.task,
-            by=args.by,
-            content=args.content or "",
-            deliverables=args.deliverables,
-            contract=contract or None,
-            note=args.note or "",
-            tier=args.tier or None,
-            user_approved=args.user_approved,
-        )
+        detail = update_task(root, args.task, status="done", note=args.note or "", by=args.by)
     except ValueError as e:
         raise SystemExit(f"[why] {e}")
     if args.json:
         print(json.dumps(detail, ensure_ascii=False, indent=2))
         return
-    print(f"[why] done {detail['id']} -> {detail['quadrant_zh']} ({detail['title']})")
+    print(f"[why] done {detail['id']} ({detail['title']})")
 
 
-def _run_shelve(root: Path, args: argparse.Namespace) -> None:
+def _run_reopen(root: Path, args: argparse.Namespace) -> None:
     try:
-        detail = shelve_task(
-            root,
-            args.task,
-            by=args.by,
-            note=args.note or "",
-            content=args.content or "",
-            user_approved=args.user_approved,
-        )
+        detail = update_task(root, args.task, status="todo", note=args.note or "", by=args.by)
     except ValueError as e:
         raise SystemExit(f"[why] {e}")
     if args.json:
         print(json.dumps(detail, ensure_ascii=False, indent=2))
         return
-    print(f"[why] shelved {detail['id']} -> 想过未落地 ({detail['title']})")
-
-
-def _run_promote(root: Path, args: argparse.Namespace) -> None:
-    try:
-        detail = update_task(
-            root,
-            args.task,
-            tier="deliverable",
-            status="done" if args.done else None,
-            note=args.note or "",
-            by=args.by,
-            user_approved=args.user_approved,
-        )
-    except ValueError as e:
-        raise SystemExit(f"[why] {e}")
-    if args.json:
-        print(json.dumps(detail, ensure_ascii=False, indent=2))
-        return
-    print(f"[why] promoted {detail['id']} -> {detail['quadrant_zh']} ({detail['title']})")
+    print(f"[why] reopened {detail['id']} -> todo ({detail['title']})")
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(
-        prog="render_tasklog.py",
-        description="Four-quadrant project asset log & HTML board (see module docstring).")
-    parser.add_argument("--root", type=Path, default=REPO_ROOT / ".whylog",
-                        help="store root dir (default: <repo>/.whylog)")
+    parser = argparse.ArgumentParser(prog="render_tasklog.py", description="Two-state task board (todo | done) & decision log.")
+    parser.add_argument("--root", type=Path, default=REPO_ROOT / ".whylog", help="store root dir (default: <repo>/.whylog)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    build_add_parser(sub.add_parser("add", help="append an event (validates, re-renders, inner-git commits)"))
-    build_stage_parser(sub.add_parser("stage", help="manage Kanban module columns in configs/tasklog/config.json"))
+    build_add_parser(sub.add_parser("add", help="append an event"))
+    build_stage_parser(sub.add_parser("stage", help="manage Kanban module columns"))
 
-    lp = sub.add_parser("ls", help="list tasks (supports JSON output for AI agents)")
-    lp.add_argument("--quadrant", help="comma-separated quadrants (delivered,spike_done,planned,shelved)")
-    lp.add_argument("--status", help="comma-separated statuses (planned,done,shelved)")
-    lp.add_argument("--tier", help="comma-separated delivery boundaries (deliverable,spike)")
+    lp = sub.add_parser("ls", help="list cards")
+    lp.add_argument("--status", help="comma-separated statuses (todo,done)")
     lp.add_argument("--unit", help="filter by unit/module prefix")
     lp.add_argument("--json", action="store_true", help="output JSON")
 
-    dp = sub.add_parser("delivery", help="show project assets grouped by four quadrants")
-    dp.add_argument("--quadrant", help="comma-separated quadrants to display (default: all four)")
-    dp.add_argument("--tier", help="comma-separated delivery boundaries (deliverable,spike)")
-    dp.add_argument("--json", action="store_true", help="output JSON")
-
-    sh = sub.add_parser("show", help="show single task detail")
+    sh = sub.add_parser("show", help="show single card detail")
     sh.add_argument("task", help="task id or @last")
     sh.add_argument("--json", action="store_true", help="output JSON")
 
-    dn = sub.add_parser("done", help="mark a task done (defaults to spike_done; no approval needed)")
+    dn = sub.add_parser("done", help="mark a card as done")
     dn.add_argument("task", help="task id or @last")
-    dn.add_argument("--by", default="antigravity")
-    dn.add_argument("--content", default="")
-    dn.add_argument("--purpose", default="")
-    dn.add_argument("--input", default="")
-    dn.add_argument("--action", default="")
-    dn.add_argument("--output", default="")
-    dn.add_argument("--deliverable", action="append", dest="deliverables")
-    dn.add_argument("--tier", choices=TIERS, default="")
+    dn.add_argument("--by", default="human")
     dn.add_argument("--note", default="")
-    dn.add_argument("--user-approved", action="store_true", dest="user_approved")
     dn.add_argument("--json", action="store_true")
 
-    svt = sub.add_parser("shelve", help="mark an idea/task as shelved (想过未落地)")
-    svt.add_argument("task", help="task id or @last")
-    svt.add_argument("--by", default="antigravity")
-    svt.add_argument("--content", default="")
-    svt.add_argument("--note", default="")
-    svt.add_argument("--user-approved", action="store_true", dest="user_approved")
-    svt.add_argument("--json", action="store_true")
-
-    pr = sub.add_parser("promote", help="promote a task to tier=deliverable (external delivery; agents require --user-approved)")
-    pr.add_argument("task", help="task id or @last")
-    pr.add_argument("--by", default="human")
-    pr.add_argument("--done", action="store_true", help="also set status=done")
-    pr.add_argument("--note", default="")
-    pr.add_argument("--user-approved", action="store_true", dest="user_approved")
-    pr.add_argument("--json", action="store_true")
+    ro = sub.add_parser("reopen", help="reopen a done card back to todo")
+    ro.add_argument("task", help="task id or @last")
+    ro.add_argument("--by", default="human")
+    ro.add_argument("--note", default="")
+    ro.add_argument("--json", action="store_true")
 
     hk = sub.add_parser("hook", help="lifecycle hook adapter")
     hk.add_argument("client", choices=("antigravity",))
@@ -3957,41 +2850,26 @@ def main(argv=None) -> None:
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--open", action="store_true", help="open the Kanban board in the browser (macOS)")
-    sub.add_parser("brief", help="print four-quadrant summary + planned tasks + RUNLOG drift")
-    sub.add_parser("nudge", help="Stop hook: remind once on unlogged decision signals (reads hook JSON on stdin)")
-    sub.add_parser("doctor", help="one-shot health check: store/views/hooks/config/goal/lock")
+    sub.add_parser("brief", help="print 2-state task summary + RUNLOG drift")
+    sub.add_parser("nudge", help="Stop hook: remind once on unlogged decision signals")
+    sub.add_parser("doctor", help="one-shot health check")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     if args.cmd == "hook":
         run_antigravity_hook(root, args.event)
         return
     root.mkdir(parents=True, exist_ok=True)
-    if args.cmd == "add":
-        run_add(root, args)
-    elif args.cmd == "stage":
-        run_stage(root, args)
-    elif args.cmd == "ls":
-        _run_ls(root, args)
-    elif args.cmd == "delivery":
-        _run_delivery(root, args)
-    elif args.cmd == "show":
-        _run_show(root, args)
-    elif args.cmd == "done":
-        _run_done(root, args)
-    elif args.cmd == "shelve":
-        _run_shelve(root, args)
-    elif args.cmd == "promote":
-        _run_promote(root, args)
-    elif args.cmd == "serve":
-        run_serve(root, args)
-    elif args.cmd == "brief":
-        run_brief(root)
-    elif args.cmd == "nudge":
-        run_nudge(root)
-    elif args.cmd == "doctor":
-        run_doctor(root, _repo_for(root))
-    else:
-        run_render(root, args)
+    if args.cmd == "add": run_add(root, args)
+    elif args.cmd == "stage": run_stage(root, args)
+    elif args.cmd == "ls": _run_ls(root, args)
+    elif args.cmd == "show": _run_show(root, args)
+    elif args.cmd == "done": _run_done(root, args)
+    elif args.cmd == "reopen": _run_reopen(root, args)
+    elif args.cmd == "serve": run_serve(root, args)
+    elif args.cmd == "brief": run_brief(root)
+    elif args.cmd == "nudge": run_nudge(root)
+    elif args.cmd == "doctor": run_doctor(root, _repo_for(root))
+    else: run_render(root, args)
 
 if __name__ == "__main__":
     main()

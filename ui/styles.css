@@ -160,33 +160,19 @@ button, input, select, textarea {
   font-weight: 600;
 }
 
-.stat-pill.is-delivered {
+.stat-pill.is-done {
   background: var(--ok-bg);
   color: var(--ok-fg);
   border-color: transparent;
 }
-.stat-pill.is-delivered strong { color: var(--ok-fg); }
+.stat-pill.is-done strong { color: var(--ok-fg); }
 
-.stat-pill.is-spike_done {
-  background: var(--info-bg);
-  color: var(--info-fg);
-  border-color: transparent;
-}
-.stat-pill.is-spike_done strong { color: var(--info-fg); }
-
-.stat-pill.is-planned {
-  background: var(--bg-2);
+.stat-pill.is-todo {
+  background: var(--bg-3);
   color: var(--fg-2);
-  border-color: var(--bd-1);
-}
-.stat-pill.is-planned strong { color: var(--fg-1); }
-
-.stat-pill.is-shelved {
-  background: var(--warn-bg);
-  color: var(--warn-fg);
   border-color: transparent;
 }
-.stat-pill.is-shelved strong { color: var(--warn-fg); }
+.stat-pill.is-todo strong { color: var(--fg-1); }
 
 .header-actions {
   display: flex;
@@ -412,24 +398,14 @@ button, input, select, textarea {
   gap: 5px;
 }
 
-.chip.active.q-delivered {
+.chip.active.st-done {
   background: var(--ok-bg);
   color: var(--ok-fg);
 }
 
-.chip.active.q-spike_done {
-  background: var(--info-bg);
-  color: var(--info-fg);
-}
-
-.chip.active.q-planned {
+.chip.active.st-todo {
   background: var(--bg-3);
   color: var(--fg-1);
-}
-
-.chip.active.q-shelved {
-  background: var(--warn-bg);
-  color: var(--warn-fg);
 }
 
 .q-badge {
@@ -441,10 +417,8 @@ button, input, select, textarea {
   font-weight: 600;
   line-height: 1.6;
 }
-.q-badge.q-delivered { background: var(--ok-bg); color: var(--ok-fg); }
-.q-badge.q-spike_done { background: var(--info-bg); color: var(--info-fg); }
-.q-badge.q-planned { background: var(--bg-3); color: var(--fg-2); }
-.q-badge.q-shelved { background: var(--warn-bg); color: var(--warn-fg); }
+.q-badge.st-done { background: var(--ok-bg); color: var(--ok-fg); }
+.q-badge.st-todo { background: var(--bg-3); color: var(--fg-2); }
 
 .btn-warn {
   background: var(--warn-bg);
@@ -831,20 +805,12 @@ button, input, select, textarea {
   background: var(--bg-3);
 }
 
-.td-subcard.q-delivered {
+.td-subcard.st-done {
   border-left-color: var(--ok-fg);
 }
 
-.td-subcard.q-spike_done {
-  border-left-color: var(--info-fg);
-}
-
-.td-subcard.q-planned {
+.td-subcard.st-todo {
   border-left-color: var(--fg-3);
-}
-
-.td-subcard.q-shelved {
-  border-left-color: var(--warn-fg);
 }
 
 .td-subcard.busy {
@@ -923,25 +889,8 @@ button, input, select, textarea {
   background: var(--fg-3);
 }
 
-.sub-dot.q-delivered { background: var(--ok-fg); }
-.sub-dot.q-spike_done { background: var(--info-fg); }
-.sub-dot.q-planned { background: var(--fg-3); }
-.sub-dot.q-shelved { background: var(--warn-fg); }
-
-.sub-tier-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 5px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1.5;
-  background: var(--bg-3);
-  color: var(--fg-2);
-}
-
-.sub-tier-pill.tier-deliverable { background: var(--ok-bg); color: var(--ok-fg); }
-.sub-tier-pill.tier-spike { background: var(--info-bg); color: var(--info-fg); }
+.sub-dot.st-done { background: var(--ok-fg); }
+.sub-dot.st-todo { background: var(--fg-3); }
 
 .sub-status {
   display: inline-flex;

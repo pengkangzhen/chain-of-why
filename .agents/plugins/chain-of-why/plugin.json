@@ -1,12 +1,12 @@
 {
   "name": "chain-of-why",
   "displayName": "Chain of Why",
-  "version": "2.0.0",
-  "description": "Four-quadrant project asset board & decision log for exploratory research: distinguish delivered (Deliverable), internal done, planned work, and shelved ideas without ticket ceremony.",
+  "version": "3.0.0",
+  "description": "Two-state task board & decision log: todo (待做) vs done (已完成).",
   "suggestedPrompts": [
-    "用 view-board 查看项目全景（正式交付 / 探索已完成 / 计划要做 / 想过未落地）",
-    "用 add-todo 记一条「计划要做」或「想过未落地」的想法备忘（不动代码）",
-    "用 run-task 完成当前任务并直接落入「探索已完成」（免人工验收）",
-    "打开看板面板，一键把已完成任务设为正式交付或批量大扫除"
+    "用 view-board 查看当前看板（待做 vs 已完成）",
+    "用 add-todo 把刚才讨论确定的计划记成待办卡片",
+    "用 run-task 完成一个待做任务并直接标为已完成",
+    "打开看板面板，一键切换卡片状态（待做 ↔ 已完成）"
   ]
 }
